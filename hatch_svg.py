@@ -1,0 +1,2555 @@
+#!/usr/bin/env python3
+"""
+Генератор векторной гравюры и штриховки (SVG) по входному изображению.
+
+Единый параметр частоты линий во всех режимах: --step (алиас --spacing).
+Поддерживает как явное значение в пикселях (например, --step 6.5),
+так и автоматический подбор по разрешению и детализации (--step auto, по умолчанию).
+
+По умолчанию SVG сохраняется в пиксельных координатах (1 ед. SVG = 1 px).
+Если нужен вывод в миллиметрах (для печати/плоттера), передайте --width-mm 210.
+
+Поддерживаемые режимы (--style):
+  1. contour    — Изолинии глубины + мягкая радиальная опора (ленты <path fill>).
+  2. spiral     — Непрерывная спираль с рельефной деформацией по глубине (ленты <path fill>).
+  3. engraving  — Классическая двойная штриховка (резцовая гравюра):
+                  два гладких семейства под острым углом (--cross-angle 46 deg),
+                  мягкая передача светов без «выжженных» белых пятен,
+                  тонкие волосяные линии в светах и заостренные концы штрихов.
+  4. plotter    — Плоттер-совместимая штриховка фиксированной толщины (<path stroke>):
+                  поле направлений по структурному тензору изображения (ETF) с опорой
+                  на глубину в плоских зонах, штрих-пунктирная модуляция длины/паузы
+                  и непрерывные контурные линии по краям.
+
+Примеры запуска:
+  python hatch_svg.py input.jpg output.svg --style contour --step auto
+  python hatch_svg.py input.jpg output.svg --style spiral --step 6.5 --depth-warp 3.0
+  python hatch_svg.py input.jpg output.svg --style engraving --step auto
+  python hatch_svg.py input.jpg output.svg --style engraving --step 6 --triple-hatch
+  python hatch_svg.py input.jpg output.svg --style plotter --step auto --pen-width 1.15
+  python hatch_svg.py input.jpg output.svg --style plotter --step 5.5 --width-mm 210 --pen-width-mm 0.25
+  python hatch_svg.py input.jpg output.svg --model Intel/dpt-swinv2-tiny-256 --save-maps
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+import math
+import os
+import random
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+from xml.sax.saxutils import quoteattr
+
+import numpy as np
+from PIL import Image
+from scipy.ndimage import convolve, gaussian_filter, gaussian_filter1d, map_coordinates
+
+Point = Tuple[float, float]
+Polyline = List[Point]
+
+
+class _HelpFormatter(argparse.RawDescriptionHelpFormatter):
+    def __init__(self, prog: str) -> None:
+        super().__init__(prog, max_help_position=34, width=98)
+
+
+def parse_args() -> argparse.Namespace:
+    description = """Генератор векторной гравюры и штриховки (SVG) из фотографии.
+
+Скрипт оценивает карту глубины одной нейросетью (без второй модели нормалей),
+строит градиентное поле/структурный тензор изображения (ETF) и создаёт готовый
+многослойный SVG с равномерной частотой заполнения.
+
+Координаты по умолчанию задаются в пикселях (1 ед. SVG = 1 px).
+Чтобы получить физический масштаб в миллиметрах (печать/плоттер), укажите --width-mm.
+
+Режимы (--style):
+  contour    Изолинии глубины + радиальная опора (ленты <path fill>).
+             Монотонное поле без «островков» и пустых белых пятен на склонах.
+  spiral     Непрерывная спираль с рельефной деформацией (ленты <path fill>).
+             Ограниченный зазор между витками без самопересечений и провалов.
+  engraving  Классическая двойная резцовая штриховка (ленты <path fill>).
+             Два семейства под острым углом, мягкие света и заострённые концы.
+  plotter    Фиксированная толщина линии (<path stroke>), ETF + штрих-пунктир,
+             плотные перекрёстные акценты в глубоких тенях и крупные контуры.
+"""
+
+    epilog = """Примеры запуска:
+  1) Автоматический шаг (рекомендуется для первого прогона):
+     python hatch_svg.py photo.jpg out.svg --style contour --step auto --save-maps
+
+  2) Повторный запуск с готовой картой глубины (быстро, без повторного запуска модели):
+     python hatch_svg.py photo.jpg out_dense.svg --style contour --step 4.8 --depth-map out_depth.png
+     python hatch_svg.py photo.jpg spiral.svg --style spiral --step 5.5 --depth-warp 3.0 --depth-map out_depth.png
+
+  3) Классическая двойная и тройная гравюра (резцовый стиль):
+     python hatch_svg.py photo.jpg eng.svg --style engraving --step auto
+     python hatch_svg.py photo.jpg eng3.svg --style engraving --step 2.6 --cross-angle 44 --triple-hatch --depth-map out_depth.png
+
+  4) Плоттер / перо с экспортом под формат A4 (в миллиметрах):
+     python hatch_svg.py photo.jpg pen.svg --style plotter --step 5.0 --width-mm 210 --pen-width-mm 0.25 --depth-map out_depth.png
+
+  5) Плоттер без контурного слоя и с более мягким штрихом:
+     python hatch_svg.py photo.jpg pen_soft.svg --style plotter --step 4.5 --dash-cycle 1.8 --no-contours --depth-map out_depth.png
+
+  6) Смена модели глубины на более лёгкую (Intel DPT):
+     python hatch_svg.py photo.jpg out.svg --style engraving --model Intel/dpt-swinv2-tiny-256 --device auto
+
+Подсказка по --step (алиас --spacing):
+  • Для contour / spiral обычно хорошо работает 4.5–7.0 px (при стороне ~1024 px).
+  • Для engraving лучше всего смотрится 2.0–3.5 px.
+  • Для plotter обычно оптимально 4.0–6.0 px.
+  • Значение 'auto' подбирает шаг автоматически по размеру и детализации кадра.
+"""
+
+    parser = argparse.ArgumentParser(
+        prog="hatch_svg.py",
+        description=description,
+        epilog=epilog,
+        formatter_class=_HelpFormatter,
+    )
+
+    g_io = parser.add_argument_group("Основные параметры (ввод, вывод и режим)")
+    g_io.add_argument("input", type=str, help="Входное изображение (JPG, PNG, WebP).")
+    g_io.add_argument("output", type=str, help="Путь для сохранения итогового SVG.")
+    g_io.add_argument(
+        "--style",
+        type=str,
+        default="contour",
+        choices=["contour", "spiral", "engraving", "plotter"],
+        help="Режим генерации SVG (по умолчанию: contour).",
+    )
+    g_io.add_argument(
+        "--step",
+        "--spacing",
+        dest="step",
+        type=str,
+        default="auto",
+        help="Базовый шаг между линиями в пикселях (>= 1.2) либо 'auto' (по умолчанию: auto).",
+    )
+
+    g_depth = parser.add_argument_group("Модель глубины и кэширование карт")
+    g_depth.add_argument(
+        "--model",
+        type=str,
+        default="depth-anything/Depth-Anything-V2-Small-hf",
+        help=(
+            "ID модели глубины Hugging Face "
+            "(по умолчанию: depth-anything/Depth-Anything-V2-Small-hf; "
+            "лёгкая альтернатива: Intel/dpt-swinv2-tiny-256)."
+        ),
+    )
+    g_depth.add_argument(
+        "--depth-map",
+        type=str,
+        default=None,
+        help="Путь к готовой ч/б карте глубины PNG/JPG (пропускает запуск нейросети).",
+    )
+    g_depth.add_argument(
+        "--invert-depth",
+        action="store_true",
+        help="Инвертировать глубину (если на карте чёрный = близко, белый = далеко).",
+    )
+    g_depth.add_argument(
+        "--save-maps",
+        action="store_true",
+        help="Сохранить *_depth.png, *_tone.png (и *_normals.png в plotter) рядом с SVG.",
+    )
+    g_depth.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        choices=["auto", "cpu", "cuda", "mps"],
+        help="Устройство вычисления глубины (по умолчанию: auto).",
+    )
+
+    g_svg = parser.add_argument_group("Размер холста и цвета SVG")
+    g_svg.add_argument(
+        "--max-size",
+        type=int,
+        default=1024,
+        help="Максимальная сторона входного фото в пикселях при обработке (по умолчанию: 1024).",
+    )
+    g_svg.add_argument(
+        "--width-mm",
+        type=float,
+        default=None,
+        help="Физическая ширина SVG в мм (без ключа вывод идёт в пикселях 1:1).",
+    )
+    g_svg.add_argument(
+        "--stroke-color",
+        type=str,
+        default="#111111",
+        help="Цвет линий/лент в SVG, HEX (по умолчанию: #111111).",
+    )
+    g_svg.add_argument(
+        "--bg-color",
+        type=str,
+        default="#ffffff",
+        help="Цвет фона SVG, HEX (по умолчанию: #ffffff).",
+    )
+    g_svg.add_argument(
+        "--transparent-bg",
+        action="store_true",
+        help="Не добавлять фоновый прямоугольник <rect> в SVG.",
+    )
+
+    g_tone = parser.add_argument_group("Тон, контраст и геометрия кривых (общие)")
+    g_tone.add_argument(
+        "--depth-sigma",
+        type=float,
+        default=None,
+        help="Сглаживание карты глубины (авто: 6.0 contour/spiral, ~2%% стороны engraving, 3.0 plotter).",
+    )
+    g_tone.add_argument(
+        "--gamma",
+        type=float,
+        default=None,
+        help="Гамма темноты; ниже = плотнее средние тона (авто: 1.02 contour/spiral, 0.92 engraving, 0.95 plotter).",
+    )
+    g_tone.add_argument(
+        "--contrast",
+        type=float,
+        default=None,
+        help="Контраст яркости (авто: 1.04 contour/spiral, 1.00 engraving, 1.08 plotter).",
+    )
+    g_tone.add_argument(
+        "--edge-boost",
+        type=float,
+        default=None,
+        help="Подчёркивание стыков глубины (авто: 0.0 contour/spiral, 0.12 engraving/plotter).",
+    )
+    g_tone.add_argument(
+        "--tone-sigma",
+        type=float,
+        default=0.45,
+        help="Микро-сглаживание яркости перед расчётом тона; 0 = выкл. (по умолчанию: 0.45).",
+    )
+    g_tone.add_argument(
+        "--sharpen",
+        type=float,
+        default=0.35,
+        help="Усиление локальной резкости деталей: глаза, брови, губы (по умолчанию: 0.35).",
+    )
+    g_tone.add_argument(
+        "--simplify-tol",
+        type=float,
+        default=None,
+        help="Допуск упрощения контуров RDP в пикселях (по умолчанию: авто от шага).",
+    )
+    g_tone.add_argument(
+        "--min-length",
+        type=float,
+        default=None,
+        help="Минимальная длина штриха/изолинии в пикселях (по умолчанию: авто от шага).",
+    )
+    g_tone.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Seed генератора случайных чисел для воспроизводимости (по умолчанию: 42).",
+    )
+
+    g_cs = parser.add_argument_group("Режимы contour и spiral (ленты по глубине и спираль)")
+    g_cs.add_argument(
+        "--center",
+        type=str,
+        default=None,
+        help="Центр опоры/спирали 'x,y' в долях кадра (напр. 0.50,0.48) или пикселях. Авто = по лицу/ближайшей зоне.",
+    )
+    g_cs.add_argument(
+        "--min-width-ratio",
+        type=float,
+        default=0.17,
+        help="Мин. толщина ленты в светах как доля локального зазора между линиями (по умолчанию: 0.17).",
+    )
+    g_cs.add_argument(
+        "--max-width-ratio",
+        type=float,
+        default=None,
+        help="Макс. толщина ленты в тенях как доля локального зазора (авто: 0.81 contour/spiral, 0.76 engraving).",
+    )
+    g_cs.add_argument(
+        "--depth-weight",
+        type=float,
+        default=0.55,
+        help="Сила рельефного изгиба изолиний в режиме contour; безопасный монотонный предел (по умолчанию: 0.55).",
+    )
+    g_cs.add_argument(
+        "--depth-warp",
+        type=float,
+        default=2.6,
+        help="Амплитуда рельефного смещения витков в шагах для режима spiral (по умолчанию: 2.6).",
+    )
+    g_cs.add_argument(
+        "--invert-warp",
+        action="store_true",
+        help="Инвертировать знак рельефной деформации витков в режиме spiral.",
+    )
+
+    g_eng = parser.add_argument_group("Режим engraving (классическая двойная/тройная гравюра)")
+    g_eng.add_argument(
+        "--cross-angle",
+        type=float,
+        default=46.0,
+        help="Угол между первым и вторым семейством штрихов в градусах, 15..75 (по умолчанию: 46).",
+    )
+    g_eng.add_argument(
+        "--primary-threshold",
+        type=float,
+        default=0.015,
+        help="Порог темноты (0..1) появления 1-го слоя штриховки (по умолчанию: 0.015).",
+    )
+    g_eng.add_argument(
+        "--cross-threshold",
+        type=float,
+        default=0.38,
+        help="Порог темноты (0..1) включения 2-го перекрёстного слоя (по умолчанию: 0.38).",
+    )
+    g_eng.add_argument(
+        "--hairline-ratio",
+        type=float,
+        default=0.045,
+        help="Толщина тончайших «волосяных» штрихов в светлой коже, доля шага; 0 = выкл. (по умолчанию: 0.045).",
+    )
+    g_eng.add_argument(
+        "--triple-hatch",
+        action="store_true",
+        help="Добавить 3-й слой штриховки в самых глубоких тенях.",
+    )
+    g_eng.add_argument(
+        "--flow-mix",
+        type=float,
+        default=0.50,
+        help="Баланс поля направлений: 0 = только изображение (ETF), 1 = только глубина (по умолчанию: 0.50).",
+    )
+
+    g_plt = parser.add_argument_group("Режим plotter (фиксированное перо, штрих-пунктир и контуры)")
+    g_plt.add_argument(
+        "--pen-width",
+        type=float,
+        default=1.2,
+        help="Фиксированная толщина линии в пикселях (по умолчанию: 1.2).",
+    )
+    g_plt.add_argument(
+        "--pen-width-mm",
+        type=float,
+        default=None,
+        help="Фиксированная толщина пера в мм (при совместном использовании с --width-mm).",
+    )
+    g_plt.add_argument(
+        "--flow-sigma",
+        type=float,
+        default=None,
+        help="Сглаживание поля направлений (авто: 3.0 plotter, ~2.2%% стороны для engraving).",
+    )
+    g_plt.add_argument(
+        "--dash-cycle",
+        type=float,
+        default=2.2,
+        help="Длина цикла штрих-пунктира как множитель шага (по умолчанию: 2.2).",
+    )
+    g_plt.add_argument(
+        "--solid-threshold",
+        type=float,
+        default=0.68,
+        help="Порог темноты (0..1), выше которого пунктир становится сплошным (по умолчанию: 0.68).",
+    )
+    g_plt.add_argument(
+        "--no-contours",
+        action="store_true",
+        help="Отключить слой крупных контурных линий (layer-3-contours).",
+    )
+    g_plt.add_argument(
+        "--contour-percentile",
+        type=float,
+        default=95.0,
+        help="Перцентиль градиента для отбора крупных контуров, 50..99.5 (по умолчанию: 95).",
+    )
+    g_plt.add_argument(
+        "--no-shadow-fill",
+        action="store_true",
+        help="Отключить плотную штриховку и перекрёстные акценты в глубоких тенях.",
+    )
+    g_plt.add_argument(
+        "--no-sort",
+        action="store_true",
+        help="Отключить сортировку линий по ближайшему соседу (быстрее на огромных файлах).",
+    )
+    g_plt.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Макс. число шагов интегрирования в одну сторону (по умолчанию: авто от диагонали кадра).",
+    )
+    return parser.parse_args()
+
+
+def resolve_style_defaults(args: argparse.Namespace) -> None:
+    st = args.style
+    if args.depth_sigma is None and st != "engraving":
+        args.depth_sigma = 3.0 if st == "plotter" else 6.0
+
+    if args.gamma is None:
+        if st == "plotter":
+            args.gamma = 0.95
+        elif st == "engraving":
+            args.gamma = 0.92
+        else:
+            args.gamma = 1.02
+
+    if args.contrast is None:
+        if st == "engraving":
+            args.contrast = 1.00
+        elif st == "plotter":
+            args.contrast = 1.08
+        else:
+            args.contrast = 1.04
+
+    if args.edge_boost is None:
+        args.edge_boost = 0.0 if st in ("contour", "spiral") else 0.12
+
+    if args.max_width_ratio is None:
+        args.max_width_ratio = 0.76 if st == "engraving" else 0.81
+
+    if args.flow_sigma is None and st != "engraving":
+        args.flow_sigma = 3.0
+
+
+def estimate_auto_step(lum: np.ndarray, depth: np.ndarray, style: str) -> Tuple[float, str]:
+    """
+    Автоподбор шага (в пикселях) с откалиброванной базой под каждый режим.
+    """
+    h, w = lum.shape
+    min_dim = float(min(w, h))
+
+    # Базовая частота линий под визуальный характер каждого стиля
+    divisor = {
+        "engraving": 340.0,  # ~3.0 px при 1024 px — тонкая резцовая гравюра
+        "contour": 185.0,    # ~5.5 px при 1024 px
+        "spiral": 185.0,     # ~5.5 px при 1024 px
+        "plotter": 205.0,    # ~5.0 px при 1024 px
+    }.get(style, 200.0)
+    base = min_dim / divisor
+
+    g_fine = gaussian_filter(lum, sigma=0.9)
+    g_mid = gaussian_filter(lum, sigma=3.2)
+    dog = np.abs(g_fine - g_mid)
+    gx, gy = scharr_gradients(g_fine)
+    grad = np.hypot(gx, gy)
+
+    fg_thr = float(np.percentile(depth, 45.0))
+    fg_mask = depth >= fg_thr
+    if int(np.sum(fg_mask)) < 64:
+        fg_mask = np.ones_like(depth, dtype=bool)
+
+    dog_fg = dog[fg_mask]
+    grad_fg = grad[fg_mask]
+    detail_density = float(np.mean(dog_fg > 0.032))
+    grad_energy = float(np.percentile(grad_fg, 85.0))
+    score = 0.65 * min(1.0, detail_density / 0.35) + 0.35 * min(1.0, grad_energy / 0.16)
+
+    # Умеренная коррекция: гладкая кожа не раздувает шаг до грубых полос
+    if score >= 0.72:
+        detail_mult = 0.84
+        label = "высокая"
+    elif score >= 0.48:
+        detail_mult = 0.94
+        label = "средняя"
+    elif score >= 0.28:
+        detail_mult = 1.02
+        label = "умеренная"
+    else:
+        detail_mult = 1.10
+        label = "низкая (гладкие формы)"
+
+    raw_step = base * detail_mult
+    min_bound = 1.5 if style == "engraving" else 2.5
+    max_bound = max(6.0, min_dim / (150.0 if style == "engraving" else 70.0))
+    final_step = round(max(min_bound, min(max_bound, raw_step)), 1)
+    return final_step, label
+
+
+def resolve_step_value(args: argparse.Namespace, lum: np.ndarray, depth: np.ndarray) -> float:
+    raw = str(args.step).strip().lower()
+    if raw == "auto":
+        step_val, label = estimate_auto_step(lum, depth, args.style)
+        print(f"Автоподбор шага: {step_val:.1f} px (детализация: {label})")
+    else:
+        try:
+            step_val = max(1.2, float(raw))
+        except ValueError as exc:
+            raise ValueError(
+                f"Неверное значение --step '{args.step}'. Укажите число в пикселях или 'auto'."
+            ) from exc
+    if args.simplify_tol is None:
+        args.simplify_tol = max(0.06, min(0.28, step_val * 0.03))
+    if args.min_length is None:
+        args.min_length = max(4.0, step_val * 1.4)
+    return step_val
+
+
+def select_device(requested: str) -> str:
+    import torch
+
+    if requested != "auto":
+        return requested
+    if torch.cuda.is_available():
+        return "cuda"
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def load_image_resized(path: str, max_size: int) -> Image.Image:
+    img = Image.open(path).convert("RGB")
+    w, h = img.size
+    scale = max_size / max(w, h)
+    if scale < 1.0:
+        new_w = max(16, int(round(w * scale)))
+        new_h = max(16, int(round(h * scale)))
+        img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    return img
+
+
+def normalize_depth(raw: np.ndarray, invert: bool = False) -> np.ndarray:
+    arr = raw.astype(np.float32)
+    low, high = np.percentile(arr, [1.0, 99.0])
+    if high - low < 1e-6:
+        norm = np.full_like(arr, 0.5, dtype=np.float32)
+    else:
+        norm = np.clip((arr - low) / (high - low), 0.0, 1.0)
+    if invert:
+        norm = 1.0 - norm
+    return norm
+
+
+def estimate_depth(image: Image.Image, model_id: str, device_pref: str) -> np.ndarray:
+    import torch
+    from transformers import AutoImageProcessor, AutoModelForDepthEstimation
+
+    device = select_device(device_pref)
+    print(f"[1/4] Загрузка модели глубины '{model_id}' ({device})...")
+    processor = AutoImageProcessor.from_pretrained(model_id)
+    model = AutoModelForDepthEstimation.from_pretrained(model_id)
+    model.to(device)
+    model.eval()
+
+    inputs = processor(images=image, return_tensors="pt")
+    inputs = {k: v.to(device) for k, v in inputs.items()}
+
+    with torch.no_grad():
+        outputs = model(**inputs)
+        predicted_depth = outputs.predicted_depth
+
+    w, h = image.size
+    prediction = torch.nn.functional.interpolate(
+        predicted_depth.unsqueeze(1),
+        size=(h, w),
+        mode="bicubic",
+        align_corners=False,
+    )
+    return prediction.squeeze().cpu().numpy()
+
+
+def load_depth_map(path: str, size: Tuple[int, int]) -> np.ndarray:
+    depth_img = Image.open(path).convert("L")
+    if depth_img.size != size:
+        depth_img = depth_img.resize(size, Image.Resampling.BICUBIC)
+    return np.asarray(depth_img, dtype=np.float32) / 255.0
+
+
+def scharr_gradients(arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    kx = np.array([[-3.0, 0.0, 3.0], [-10.0, 0.0, 10.0], [-3.0, 0.0, 3.0]], dtype=np.float32) / 32.0
+    ky = np.array([[-3.0, -10.0, -3.0], [0.0, 0.0, 0.0], [3.0, 10.0, 3.0]], dtype=np.float32) / 32.0
+    gx = convolve(arr, kx, mode="nearest")
+    gy = convolve(arr, ky, mode="nearest")
+    return gx, gy
+
+
+def compute_depth_edge(depth_smooth: np.ndarray) -> np.ndarray:
+    dx, dy = scharr_gradients(depth_smooth)
+    edge_mag = np.hypot(dx, dy)
+    edge_p98 = float(np.percentile(edge_mag, 98.0))
+    if edge_p98 > 1e-6:
+        return np.clip(edge_mag / edge_p98, 0.0, 1.0).astype(np.float32)
+    return np.zeros_like(edge_mag, dtype=np.float32)
+
+
+def compute_luminance(image: Image.Image) -> np.ndarray:
+    rgb = np.asarray(image, dtype=np.float32) / 255.0
+    return (0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]).astype(
+        np.float32
+    )
+
+
+def compute_sharp_darkness(
+    lum: np.ndarray,
+    depth_edge: np.ndarray,
+    tone_sigma: float,
+    sharpen: float,
+    contrast: float,
+    gamma: float,
+    edge_boost: float,
+    tone_corridor: bool = False,
+) -> np.ndarray:
+    work = lum.copy()
+    if sharpen > 1e-4:
+        blurred = gaussian_filter(work, sigma=1.1)
+        work = work + sharpen * (work - blurred)
+    if tone_sigma > 1e-4:
+        work = gaussian_filter(work, sigma=tone_sigma)
+
+    if tone_corridor:
+        # Мягкая перцентильная нормализация p2..p98 удерживает полутона и не дает уходить в «провалы»
+        p2, p98 = np.percentile(work, [2.0, 98.0])
+        if float(p98 - p2) > 0.12:
+            stretched = np.clip((work - float(p2)) / float(p98 - p2), 0.0, 1.0)
+            work = 0.65 * work + 0.35 * stretched
+
+    work = np.clip((work - 0.5) * contrast + 0.5, 0.0, 1.0)
+    darkness = np.power(np.clip(1.0 - work, 0.0, 1.0), max(0.1, gamma))
+    if edge_boost > 1e-4:
+        darkness = np.clip(darkness + edge_boost * depth_edge, 0.0, 1.0)
+
+    if tone_corridor:
+        # Компрессия светов и теней (soft-knee): без выбитых белых пятен и слипшихся чёрных зон
+        compressed = darkness / (1.0 + 0.16 * darkness) * 1.09
+        compressed = np.clip(compressed, 0.0, 1.0)
+        darkness = 0.08 + 0.86 * compressed
+    return darkness.astype(np.float32)
+
+
+def compute_structure_tensor_flow(
+    lum: np.ndarray,
+    flow_sigma: float,
+    grad_sigma: float = 0.85,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    lum_s = gaussian_filter(lum, sigma=max(0.3, grad_sigma))
+    gx, gy = scharr_gradients(lum_s)
+    jxx = gaussian_filter(gx * gx, sigma=max(0.8, flow_sigma))
+    jxy = gaussian_filter(gx * gy, sigma=max(0.8, flow_sigma))
+    jyy = gaussian_filter(gy * gy, sigma=max(0.8, flow_sigma))
+
+    diff = jxx - jyy
+    cross = 2.0 * jxy
+    aniso = np.hypot(diff, cross)
+    trace = jxx + jyy
+
+    coherence = np.clip(aniso / (trace + 1e-7), 0.0, 1.0).astype(np.float32)
+    phi_grad = np.arctan2(cross, diff)
+    theta_etf = (0.5 * phi_grad + math.pi * 0.5).astype(np.float32)
+
+    raw_energy = np.sqrt(np.maximum(trace, 0.0))
+    p95 = float(np.percentile(raw_energy, 95.0))
+    energy = np.clip(raw_energy / (p95 + 1e-6), 0.0, 1.0).astype(np.float32)
+    return theta_etf, coherence, energy, gx, gy
+
+
+def compute_depth_contour_field(
+    depth: np.ndarray,
+    depth_sigma: float,
+    smooth_sigma: float = 4.5,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    d_smooth = gaussian_filter(depth, sigma=max(0.8, depth_sigma))
+    dx, dy = scharr_gradients(d_smooth)
+    sx = -dx * 6.0
+    sy = -dy * 6.0
+    sz = np.ones_like(sx, dtype=np.float32)
+    nlen = np.sqrt(sx * sx + sy * sy + sz * sz) + 1e-8
+    nx_scr, ny_scr, nz = sx / nlen, sy / nlen, sz / nlen
+
+    slope_mag = np.hypot(nx_scr, ny_scr)
+    raw_theta = np.arctan2(ny_scr, nx_scr) + math.pi * 0.5
+
+    fb = math.radians(38.0)
+    weight = slope_mag * slope_mag
+    reg = float(np.percentile(weight, 50.0)) * 0.45 + 1e-4
+    u = gaussian_filter(weight * np.cos(2.0 * raw_theta) + reg * math.cos(2.0 * fb), sigma=smooth_sigma)
+    v = gaussian_filter(weight * np.sin(2.0 * raw_theta) + reg * math.sin(2.0 * fb), sigma=smooth_sigma)
+    theta_d = (0.5 * np.arctan2(v, u)).astype(np.float32)
+    depth_edge = compute_depth_edge(d_smooth)
+    return theta_d, nx_scr, -ny_scr, nz, depth_edge
+
+
+def blend_orientation_fields_with_strength(
+    theta_a: np.ndarray,
+    theta_b: np.ndarray,
+    weight_a: np.ndarray,
+    smooth_sigma: float = 2.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    wa = np.clip(weight_a, 0.0, 1.0)
+    wb = 1.0 - wa
+    u = wa * np.cos(2.0 * theta_a) + wb * np.cos(2.0 * theta_b)
+    v = wa * np.sin(2.0 * theta_a) + wb * np.sin(2.0 * theta_b)
+    if smooth_sigma > 0.2:
+        u = gaussian_filter(u, sigma=smooth_sigma)
+        v = gaussian_filter(v, sigma=smooth_sigma)
+    strength = np.clip(np.hypot(u, v), 0.0, 1.0).astype(np.float32)
+    theta = (0.5 * np.arctan2(v, u)).astype(np.float32)
+    return theta, strength
+
+
+def blend_orientation_fields(
+    theta_a: np.ndarray,
+    theta_b: np.ndarray,
+    weight_a: np.ndarray,
+    smooth_sigma: float = 2.0,
+) -> np.ndarray:
+    theta, _ = blend_orientation_fields_with_strength(theta_a, theta_b, weight_a, smooth_sigma)
+    return theta
+
+
+def detect_focal_center(depth: np.ndarray, center_arg: Optional[str]) -> Tuple[float, float]:
+    h, w = depth.shape
+    if center_arg:
+        parts = center_arg.split(",")
+        if len(parts) != 2:
+            raise ValueError("Аргумент --center должен быть в формате 'x,y', например '0.5,0.48'.")
+        fx = float(parts[0].strip())
+        fy = float(parts[1].strip())
+        if 0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0:
+            return fx * (w - 1), fy * (h - 1)
+        return max(0.0, min(w - 1.0, fx)), max(0.0, min(h - 1.0, fy))
+
+    d_smooth = gaussian_filter(depth, sigma=max(2.0, min(w, h) * 0.025))
+    # Мягкий приоритет центральной области, чтобы фокус не уходил на макушку/челку
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    cx0, cy0 = (w - 1) * 0.5, (h - 1) * 0.50
+    sx, sy = max(1.0, w * 0.32), max(1.0, h * 0.28)
+    center_prior = np.exp(-0.5 * (((xx - cx0) / sx) ** 2 + ((yy - cy0) / sy) ** 2))
+    score = d_smooth * (0.25 + 0.75 * center_prior)
+    thr = float(np.percentile(score, 93.0))
+    mask = score >= thr
+    if not np.any(mask):
+        return cx0, cy0
+    ys, xs = np.nonzero(mask)
+    weights = np.maximum(score[ys, xs] - thr + 1e-4, 1e-4)
+    return (
+        float(np.sum(xs * weights) / np.sum(weights)),
+        float(np.sum(ys * weights) / np.sum(weights)),
+    )
+
+
+def save_debug_maps(
+    base_output: Path,
+    depth: np.ndarray,
+    tone: np.ndarray,
+    nx: Optional[np.ndarray] = None,
+    ny: Optional[np.ndarray] = None,
+    nz: Optional[np.ndarray] = None,
+) -> None:
+    base_output.parent.mkdir(parents=True, exist_ok=True)
+    stem = base_output.with_suffix("")
+    Image.fromarray((np.clip(depth, 0.0, 1.0) * 255.0).astype(np.uint8), mode="L").save(
+        f"{stem}_depth.png"
+    )
+    Image.fromarray((np.clip(tone, 0.0, 1.0) * 255.0).astype(np.uint8), mode="L").save(
+        f"{stem}_tone.png"
+    )
+    saved = [f"{stem}_depth.png", f"{stem}_tone.png"]
+    if nx is not None and ny is not None and nz is not None:
+        norm_rgb = np.stack(
+            [
+                np.clip(0.5 + 0.5 * nx, 0.0, 1.0),
+                np.clip(0.5 + 0.5 * ny, 0.0, 1.0),
+                np.clip(0.5 + 0.5 * nz, 0.0, 1.0),
+            ],
+            axis=-1,
+        )
+        Image.fromarray((norm_rgb * 255.0).astype(np.uint8), mode="RGB").save(
+            f"{stem}_normals.png"
+        )
+        saved.append(f"{stem}_normals.png")
+    print("      Сохранены карты: " + ", ".join(saved))
+
+
+def sample_bilinear(arr: np.ndarray, x: float, y: float) -> float:
+    h, w = arr.shape
+    x = 0.0 if x < 0.0 else (w - 1.0 if x > w - 1.0 else x)
+    y = 0.0 if y < 0.0 else (h - 1.0 if y > h - 1.0 else y)
+    ix = int(x)
+    iy = int(y)
+    ix1 = min(ix + 1, w - 1)
+    iy1 = min(iy + 1, h - 1)
+    fx = x - ix
+    fy = y - iy
+    v00 = float(arr[iy, ix])
+    v01 = float(arr[iy, ix1])
+    v10 = float(arr[iy1, ix])
+    v11 = float(arr[iy1, ix1])
+    return (v00 * (1.0 - fx) + v01 * fx) * (1.0 - fy) + (v10 * (1.0 - fx) + v11 * fx) * fy
+
+
+def sample_bilinear_list(data: List[List[float]], w: int, h: int, x: float, y: float) -> float:
+    x = 0.0 if x < 0.0 else (w - 1.0 if x > w - 1.0 else x)
+    y = 0.0 if y < 0.0 else (h - 1.0 if y > h - 1.0 else y)
+    ix = int(x)
+    iy = int(y)
+    ix1 = ix + 1 if ix + 1 < w else w - 1
+    iy1 = iy + 1 if iy + 1 < h else h - 1
+    fx = x - ix
+    fy = y - iy
+    r0 = data[iy]
+    r1 = data[iy1]
+    return (r0[ix] * (1.0 - fx) + r0[ix1] * fx) * (1.0 - fy) + (
+        r1[ix] * (1.0 - fx) + r1[ix1] * fx
+    ) * fy
+
+
+def rdp_simplify(points: Polyline, epsilon: float) -> Polyline:
+    if epsilon <= 0.0 or len(points) <= 2:
+        return points
+
+    eps2 = epsilon * epsilon
+    keep = [False] * len(points)
+    keep[0] = True
+    keep[-1] = True
+    stack = [(0, len(points) - 1)]
+
+    while stack:
+        start, end = stack.pop()
+        if end - start <= 1:
+            continue
+        x1, y1 = points[start]
+        x2, y2 = points[end]
+        dx = x2 - x1
+        dy = y2 - y1
+        seg_len2 = dx * dx + dy * dy
+
+        max_d2 = -1.0
+        index = -1
+        for i in range(start + 1, end):
+            px, py = points[i]
+            if seg_len2 < 1e-12:
+                d2 = (px - x1) ** 2 + (py - y1) ** 2
+            else:
+                t = ((px - x1) * dx + (py - y1) * dy) / seg_len2
+                t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+                d2 = (px - (x1 + t * dx)) ** 2 + (py - (y1 + t * dy)) ** 2
+            if d2 > max_d2:
+                max_d2 = d2
+                index = i
+
+        if max_d2 > eps2 and index != -1:
+            keep[index] = True
+            stack.append((start, index))
+            stack.append((index, end))
+
+    return [pt for pt, flag in zip(points, keep) if flag]
+
+
+def smooth_polyline(points: Polyline, closed: bool, passes: int = 1) -> Polyline:
+    n = len(points)
+    if n < 4 or passes <= 0:
+        return points
+    pts = list(points)
+    for _ in range(passes):
+        nxt: Polyline = []
+        if closed:
+            for i in range(n):
+                p0, p1, p2 = pts[(i - 1) % n], pts[i], pts[(i + 1) % n]
+                nxt.append(
+                    (
+                        0.2 * p0[0] + 0.6 * p1[0] + 0.2 * p2[0],
+                        0.2 * p0[1] + 0.6 * p1[1] + 0.2 * p2[1],
+                    )
+                )
+        else:
+            nxt.append(pts[0])
+            for i in range(1, n - 1):
+                p0, p1, p2 = pts[i - 1], pts[i], pts[i + 1]
+                nxt.append(
+                    (
+                        0.2 * p0[0] + 0.6 * p1[0] + 0.2 * p2[0],
+                        0.2 * p0[1] + 0.6 * p1[1] + 0.2 * p2[1],
+                    )
+                )
+            nxt.append(pts[-1])
+        pts = nxt
+    return pts
+
+
+def resample_polyline(points: Polyline, closed: bool, step: float) -> Polyline:
+    n = len(points)
+    if n < 2:
+        return points
+    step = max(0.5, step)
+    work = points + [points[0]] if closed else points
+    cum = [0.0]
+    for i in range(1, len(work)):
+        cum.append(cum[-1] + math.hypot(work[i][0] - work[i - 1][0], work[i][1] - work[i - 1][1]))
+    total = cum[-1]
+    if total < step:
+        return points
+
+    num_samples = max(2, int(round(total / step)))
+    targets = (
+        [total * i / num_samples for i in range(num_samples)]
+        if closed
+        else [total * i / (num_samples - 1) for i in range(num_samples)]
+    )
+
+    out: Polyline = []
+    seg = 0
+    max_seg = len(work) - 2
+    for s in targets:
+        while seg < max_seg and cum[seg + 1] < s:
+            seg += 1
+        d = cum[seg + 1] - cum[seg]
+        t = (s - cum[seg]) / d if d > 1e-8 else 0.0
+        out.append(
+            (
+                work[seg][0] + t * (work[seg + 1][0] - work[seg][0]),
+                work[seg][1] + t * (work[seg + 1][1] - work[seg][1]),
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Общий построитель лент переменной толщины <path fill="...">
+# ---------------------------------------------------------------------------
+
+def widths_to_ribbon_d(
+    clean: Polyline,
+    widths: Sequence[float],
+    closed: bool,
+    scale: float,
+    simplify_tol: float,
+) -> Optional[str]:
+    n = len(clean)
+    if n < (3 if closed else 2):
+        return None
+
+    half_w: List[float] = []
+    for i in range(n):
+        if closed:
+            wv = 0.2 * widths[(i - 1) % n] + 0.6 * widths[i] + 0.2 * widths[(i + 1) % n]
+        elif 0 < i < n - 1:
+            wv = 0.2 * widths[i - 1] + 0.6 * widths[i] + 0.2 * widths[i + 1]
+        else:
+            wv = widths[i]
+        half_w.append(0.5 * max(0.0, wv))
+
+    left_pts: Polyline = []
+    right_pts: Polyline = []
+
+    for i in range(n):
+        if closed:
+            p_prev, p_cur, p_next = clean[(i - 1) % n], clean[i], clean[(i + 1) % n]
+        else:
+            p_prev = clean[i - 1] if i > 0 else clean[i]
+            p_cur = clean[i]
+            p_next = clean[i + 1] if i < n - 1 else clean[i]
+
+        vx1, vy1 = p_cur[0] - p_prev[0], p_cur[1] - p_prev[1]
+        vx2, vy2 = p_next[0] - p_cur[0], p_next[1] - p_cur[1]
+        l1, l2 = math.hypot(vx1, vy1), math.hypot(vx2, vy2)
+
+        tx, ty = p_next[0] - p_prev[0], p_next[1] - p_prev[1]
+        tlen = math.hypot(tx, ty)
+        if tlen < 1e-8:
+            tx, ty = 1.0, 0.0
+        else:
+            tx /= tlen
+            ty /= tlen
+        nx, ny = -ty, tx
+        hw_l = hw_r = half_w[i]
+
+        if l1 > 1e-5 and l2 > 1e-5:
+            ux1, uy1 = vx1 / l1, vy1 / l1
+            ux2, uy2 = vx2 / l2, vy2 / l2
+            cross = ux1 * uy2 - uy1 * ux2
+            avg_l = 0.5 * (l1 + l2)
+            if cross > 1e-4:
+                hw_l = min(hw_l, 0.68 * avg_l / cross)
+            elif cross < -1e-4:
+                hw_r = min(hw_r, 0.68 * avg_l / (-cross))
+
+        left_pts.append((p_cur[0] + nx * hw_l, p_cur[1] + ny * hw_l))
+        right_pts.append((p_cur[0] - nx * hw_r, p_cur[1] - ny * hw_r))
+
+    if closed:
+        l_simp = rdp_simplify(left_pts, simplify_tol) if simplify_tol > 0 else left_pts
+        r_simp = rdp_simplify(right_pts, simplify_tol) if simplify_tol > 0 else right_pts
+        if len(l_simp) < 3 or len(r_simp) < 3:
+            return None
+        r_rev = list(reversed(r_simp))
+        l_str = " L ".join(f"{x * scale:.2f} {y * scale:.2f}" for x, y in l_simp)
+        r_str = " L ".join(f"{x * scale:.2f} {y * scale:.2f}" for x, y in r_rev)
+        return f"M {l_str} Z M {r_str} Z"
+
+    l_simp = rdp_simplify(left_pts, simplify_tol) if simplify_tol > 0 else left_pts
+    r_simp = rdp_simplify(right_pts, simplify_tol) if simplify_tol > 0 else right_pts
+    outline = l_simp + list(reversed(r_simp))
+    if len(outline) < 3:
+        return None
+    coords = " L ".join(f"{x * scale:.2f} {y * scale:.2f}" for x, y in outline)
+    return f"M {coords} Z"
+
+
+def polyline_to_ribbon_d(
+    points: Polyline,
+    closed: bool,
+    dark_data: List[List[float]],
+    img_w: int,
+    img_h: int,
+    min_w: float,
+    max_w: float,
+    scale: float,
+    simplify_tol: float,
+) -> Optional[str]:
+    if len(points) < 2:
+        return None
+    clean: Polyline = [points[0]]
+    for pt in points[1:]:
+        if math.hypot(pt[0] - clean[-1][0], pt[1] - clean[-1][1]) > 1e-3:
+            clean.append(pt)
+    if closed and len(clean) > 2:
+        if math.hypot(clean[-1][0] - clean[0][0], clean[-1][1] - clean[0][1]) < 1e-3:
+            clean.pop()
+    raw_w = [
+        min_w + (max_w - min_w) * sample_bilinear_list(dark_data, img_w, img_h, x, y)
+        for x, y in clean
+    ]
+    return widths_to_ribbon_d(clean, raw_w, closed, scale, simplify_tol)
+
+
+# ---------------------------------------------------------------------------
+# Пространственная хеш-сетка и трассировка линий тока (без зазоров по краям)
+# ---------------------------------------------------------------------------
+
+class SpatialHash:
+    def __init__(self, width: int, height: int, cell_size: float) -> None:
+        self.cell_size = max(1.0, float(cell_size))
+        self.inv_cell = 1.0 / self.cell_size
+        self.cols = int(math.ceil(width * self.inv_cell)) + 1
+        self.rows = int(math.ceil(height * self.inv_cell)) + 1
+        self.cells: List[List[Tuple[float, float]]] = [[] for _ in range(self.cols * self.rows)]
+
+    def _index(self, x: float, y: float) -> Tuple[int, int]:
+        cx = int(x * self.inv_cell)
+        cy = int(y * self.inv_cell)
+        cx = 0 if cx < 0 else (self.cols - 1 if cx >= self.cols else cx)
+        cy = 0 if cy < 0 else (self.rows - 1 if cy >= self.rows else cy)
+        return cx, cy
+
+    def is_clear(self, x: float, y: float, min_dist: float) -> bool:
+        d2 = min_dist * min_dist
+        cx, cy = self._index(x, y)
+        r = max(1, int(math.ceil(min_dist * self.inv_cell)))
+        x0 = max(0, cx - r)
+        x1 = min(self.cols - 1, cx + r)
+        y0 = max(0, cy - r)
+        y1 = min(self.rows - 1, cy + r)
+        cols = self.cols
+        cells = self.cells
+        for gy in range(y0, y1 + 1):
+            row_offset = gy * cols
+            for gx in range(x0, x1 + 1):
+                for px, py in cells[row_offset + gx]:
+                    dx = x - px
+                    dy = y - py
+                    if dx * dx + dy * dy < d2:
+                        return False
+        return True
+
+    def insert(self, x: float, y: float) -> None:
+        cx, cy = self._index(x, y)
+        self.cells[cy * self.cols + cx].append((x, y))
+
+
+def sample_field_vec(
+    cos2_t: List[List[float]],
+    sin2_t: List[List[float]],
+    x: float,
+    y: float,
+    w: int,
+    h: int,
+) -> Tuple[float, float]:
+    """Непрерывная билинейная интерполяция в пространстве двойного угла (без скачков на седлах)."""
+    ix = int(x)
+    iy = int(y)
+    ix = 0 if ix < 0 else (w - 2 if ix >= w - 1 else ix)
+    iy = 0 if iy < 0 else (h - 2 if iy >= h - 1 else iy)
+    fx = x - ix
+    fy = y - iy
+
+    w00, w01 = (1.0 - fx) * (1.0 - fy), fx * (1.0 - fy)
+    w10, w11 = (1.0 - fx) * fy, fx * fy
+
+    u = (
+        w00 * cos2_t[iy][ix]
+        + w01 * cos2_t[iy][ix + 1]
+        + w10 * cos2_t[iy + 1][ix]
+        + w11 * cos2_t[iy + 1][ix + 1]
+    )
+    v = (
+        w00 * sin2_t[iy][ix]
+        + w01 * sin2_t[iy][ix + 1]
+        + w10 * sin2_t[iy + 1][ix]
+        + w11 * sin2_t[iy + 1][ix + 1]
+    )
+    if u * u + v * v < 1e-12:
+        return 1.0, 0.0
+    ang = 0.5 * math.atan2(v, u)
+    return math.cos(ang), math.sin(ang)
+
+
+def hits_self(x: float, y: float, min_dist: float, own_pts: Sequence[Point], ignore_tail: int) -> bool:
+    limit = len(own_pts) - ignore_tail
+    if limit <= 0:
+        return False
+    d2 = min_dist * min_dist
+    for i in range(limit):
+        px, py = own_pts[i]
+        dx = x - px
+        dy = y - py
+        if dx * dx + dy * dy < d2:
+            return True
+    return False
+
+
+def _generate_edge_and_grid_seeds(
+    w: int,
+    h: int,
+    spacing: float,
+    mask_data: Optional[List[List[float]]],
+    mask_threshold: float,
+    rng: random.Random,
+) -> List[Point]:
+    seed_step = max(2.0, spacing * 0.68)
+    seeds: List[Point] = []
+    y = 0.75
+    while y <= h - 1.25:
+        x = 0.75
+        while x <= w - 1.25:
+            jx = max(0.5, min(w - 1.25, x + rng.uniform(-0.35, 0.35) * seed_step))
+            jy = max(0.5, min(h - 1.25, y + rng.uniform(-0.35, 0.35) * seed_step))
+            if mask_data is None or mask_data[int(jy)][int(jx)] >= mask_threshold:
+                seeds.append((jx, jy))
+            x += seed_step
+        y += seed_step
+
+    # Явные стартовые точки по всем 4 границам кадра — убирает пустые полосы у краев
+    border_step = max(2.0, spacing * 0.75)
+    bx = 0.75
+    while bx <= w - 1.25:
+        for by in (0.75, h - 1.5):
+            if mask_data is None or mask_data[int(by)][int(bx)] >= mask_threshold:
+                seeds.append((bx, by))
+        bx += border_step
+    by = 0.75
+    while by <= h - 1.25:
+        for bx in (0.75, w - 1.5):
+            if mask_data is None or mask_data[int(by)][int(bx)] >= mask_threshold:
+                seeds.append((bx, by))
+        by += border_step
+
+    rng.shuffle(seeds)
+    return seeds
+
+
+def trace_uniform_streamlines(
+    theta: np.ndarray,
+    spacing: float,
+    grid: SpatialHash,
+    seed_points: Optional[Sequence[Point]],
+    mask_data: Optional[List[List[float]]],
+    mask_threshold: float,
+    seed_ratio: float,
+    test_ratio: float,
+    step_size: float,
+    min_length: float,
+    max_steps: int,
+    rng: random.Random,
+    strength_data: Optional[List[List[float]]] = None,
+    min_strength: float = 0.0,
+    max_turn_deg: Optional[float] = None,
+    turn_window_px: float = 5.5,
+) -> List[Polyline]:
+    h, w = theta.shape
+    cos_t = np.cos(2.0 * theta).tolist()
+    sin_t = np.sin(2.0 * theta).tolist()
+
+    if seed_points is None:
+        seeds = _generate_edge_and_grid_seeds(w, h, spacing, mask_data, mask_threshold, rng)
+    else:
+        seeds = list(seed_points)
+
+    seed_dist = spacing * seed_ratio
+    test_dist = spacing * test_ratio
+    ignore_tail = max(6, int(math.ceil((test_dist * 2.2) / step_size)))
+    cos_max_turn = math.cos(math.radians(max_turn_deg)) if max_turn_deg is not None else -2.0
+    turn_win_steps = max(2, int(round(turn_window_px / max(0.3, step_size))))
+    use_strength = strength_data is not None and min_strength > 0.0
+    lines: List[Polyline] = []
+
+    def integrate(
+        sx: float,
+        sy: float,
+        sign: float,
+        dir0: Tuple[float, float],
+        existing: Sequence[Point],
+    ) -> Polyline:
+        pts: Polyline = []
+        recent_dirs: deque[Tuple[float, float]] = deque(maxlen=turn_win_steps)
+        cx, cy = sx, sy
+        pdx, pdy = dir0[0] * sign, dir0[1] * sign
+        recent_dirs.append((pdx, pdy))
+        for _ in range(max_steps):
+            vx1, vy1 = sample_field_vec(cos_t, sin_t, cx, cy, w, h)
+            if vx1 * pdx + vy1 * pdy < 0.0:
+                vx1, vy1 = -vx1, -vy1
+            mx = cx + 0.5 * step_size * vx1
+            my = cy + 0.5 * step_size * vy1
+            if mx < 0.25 or mx > w - 1.25 or my < 0.25 or my > h - 1.25:
+                break
+            vx2, vy2 = sample_field_vec(cos_t, sin_t, mx, my, w, h)
+            if vx2 * vx1 + vy2 * vy1 < 0.0:
+                vx2, vy2 = -vx2, -vy2
+            nx = cx + step_size * vx2
+            ny = cy + step_size * vy2
+            if nx < 0.25 or nx > w - 1.25 or ny < 0.25 or ny > h - 1.25:
+                break
+            if mask_data is not None and mask_data[int(ny)][int(nx)] < mask_threshold:
+                break
+            if use_strength and sample_bilinear_list(strength_data, w, h, nx, ny) < min_strength:  # type: ignore[arg-type]
+                break
+            if max_turn_deg is not None:
+                if len(recent_dirs) >= turn_win_steps:
+                    odx, ody = recent_dirs[0]
+                    if vx2 * odx + vy2 * ody < cos_max_turn:
+                        break
+                elif vx2 * pdx + vy2 * pdy < 0.72:
+                    break
+            if not grid.is_clear(nx, ny, test_dist):
+                break
+            if hits_self(nx, ny, test_dist, pts, ignore_tail):
+                break
+            if existing and hits_self(nx, ny, test_dist, existing, ignore_tail):
+                break
+            pts.append((nx, ny))
+            recent_dirs.append((vx2, vy2))
+            cx, cy = nx, ny
+            pdx, pdy = vx2, vy2
+        return pts
+
+    for sx, sy in seeds:
+        if not (0.25 <= sx <= w - 1.25 and 0.25 <= sy <= h - 1.25):
+            continue
+        if mask_data is not None and mask_data[int(sy)][int(sx)] < mask_threshold:
+            continue
+        if use_strength and sample_bilinear_list(strength_data, w, h, sx, sy) < min_strength:  # type: ignore[arg-type]
+            continue
+        if not grid.is_clear(sx, sy, seed_dist):
+            continue
+
+        dir0 = sample_field_vec(cos_t, sin_t, sx, sy, w, h)
+        fwd = integrate(sx, sy, 1.0, dir0, ())
+        bwd = integrate(sx, sy, -1.0, dir0, fwd)
+        bwd.reverse()
+        poly = bwd + [(sx, sy)] + fwd
+        if (len(poly) - 1) * step_size < min_length or len(poly) < 2:
+            continue
+        for px, py in poly:
+            grid.insert(px, py)
+        lines.append(poly)
+
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Режим 1: Изолинии глубины + мягкая радиальная опора (Marching Squares)
+# ---------------------------------------------------------------------------
+
+def _interp_edge(
+    x0: float, y0: float, v0: float, x1: float, y1: float, v1: float, level: float
+) -> Point:
+    dv = v1 - v0
+    if abs(dv) < 1e-8:
+        t = 0.5
+    else:
+        t = (level - v0) / dv
+        t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+    return x0 + t * (x1 - x0), y0 + t * (y1 - y0)
+
+
+def marching_squares_level(
+    field: np.ndarray,
+    level: float,
+    step_px: float,
+) -> List[Tuple[Polyline, bool]]:
+    """Извлекает открытые и замкнутые изолинии `field == level` с точной топологической сцепкой."""
+    rows, cols = field.shape
+    vals = field.tolist()
+    EdgeKey = Tuple[int, int, int]
+    edge_pts: Dict[EdgeKey, Point] = {}
+    adj: Dict[EdgeKey, List[EdgeKey]] = {}
+
+    def connect(a: EdgeKey, b: EdgeKey) -> None:
+        adj.setdefault(a, []).append(b)
+        adj.setdefault(b, []).append(a)
+
+    case_table: Dict[int, List[Tuple[int, int]]] = {
+        1: [(3, 2)],
+        2: [(2, 1)],
+        3: [(3, 1)],
+        4: [(0, 1)],
+        6: [(0, 2)],
+        7: [(3, 0)],
+        8: [(0, 3)],
+        9: [(0, 2)],
+        11: [(0, 1)],
+        12: [(3, 1)],
+        13: [(2, 1)],
+        14: [(3, 2)],
+    }
+
+    for r in range(rows - 1):
+        row0, row1 = vals[r], vals[r + 1]
+        y0, y1 = r * step_px, (r + 1) * step_px
+        for c in range(cols - 1):
+            v_tl, v_tr, v_br, v_bl = row0[c], row0[c + 1], row1[c + 1], row1[c]
+            idx = 0
+            if v_tl >= level:
+                idx |= 8
+            if v_tr >= level:
+                idx |= 4
+            if v_br >= level:
+                idx |= 2
+            if v_bl >= level:
+                idx |= 1
+            if idx == 0 or idx == 15:
+                continue
+
+            if idx == 5:
+                center = 0.25 * (v_tl + v_tr + v_br + v_bl)
+                pairs = [(0, 3), (2, 1)] if center >= level else [(0, 1), (3, 2)]
+            elif idx == 10:
+                center = 0.25 * (v_tl + v_tr + v_br + v_bl)
+                pairs = [(0, 1), (3, 2)] if center >= level else [(0, 3), (2, 1)]
+            else:
+                pairs = case_table[idx]
+
+            x0, x1 = c * step_px, (c + 1) * step_px
+            keys = ((0, c, r), (1, c + 1, r), (0, c, r + 1), (1, c, r))
+
+            for e_a, e_b in pairs:
+                ka, kb = keys[e_a], keys[e_b]
+                if ka not in edge_pts:
+                    if e_a == 0:
+                        edge_pts[ka] = _interp_edge(x0, y0, v_tl, x1, y0, v_tr, level)
+                    elif e_a == 1:
+                        edge_pts[ka] = _interp_edge(x1, y0, v_tr, x1, y1, v_br, level)
+                    elif e_a == 2:
+                        edge_pts[ka] = _interp_edge(x0, y1, v_bl, x1, y1, v_br, level)
+                    else:
+                        edge_pts[ka] = _interp_edge(x0, y0, v_tl, x0, y1, v_bl, level)
+                if kb not in edge_pts:
+                    if e_b == 0:
+                        edge_pts[kb] = _interp_edge(x0, y0, v_tl, x1, y0, v_tr, level)
+                    elif e_b == 1:
+                        edge_pts[kb] = _interp_edge(x1, y0, v_tr, x1, y1, v_br, level)
+                    elif e_b == 2:
+                        edge_pts[kb] = _interp_edge(x0, y1, v_bl, x1, y1, v_br, level)
+                    else:
+                        edge_pts[kb] = _interp_edge(x0, y0, v_tl, x0, y1, v_bl, level)
+                connect(ka, kb)
+
+    visited = set()
+    contours: List[Tuple[Polyline, bool]] = []
+
+    def trace_from(start_key: EdgeKey) -> Tuple[Polyline, bool]:
+        chain = [start_key]
+        visited.add(start_key)
+        cur = start_key
+        prev: Optional[EdgeKey] = None
+        closed = False
+        while True:
+            nxt: Optional[EdgeKey] = None
+            for nb in adj.get(cur, []):
+                if nb == prev:
+                    continue
+                if nb == start_key and len(chain) >= 3:
+                    closed = True
+                    nxt = None
+                    break
+                if nb not in visited:
+                    nxt = nb
+                    break
+            if nxt is None:
+                break
+            visited.add(nxt)
+            chain.append(nxt)
+            prev = cur
+            cur = nxt
+        return [edge_pts[k] for k in chain], closed
+
+    for k, nbs in adj.items():
+        if len(nbs) == 1 and k not in visited:
+            pts, is_closed = trace_from(k)
+            if len(pts) >= 2:
+                contours.append((pts, is_closed))
+    for k in adj:
+        if k not in visited:
+            pts, is_closed = trace_from(k)
+            if len(pts) >= 3:
+                contours.append((pts, is_closed))
+    return contours
+
+
+def _compute_local_ribbon_width(
+    tone: float,
+    local_step: float,
+    min_r: float,
+    max_r: float,
+    gap_ratio: float = 0.16,
+    min_gap_px: float = 0.20,
+) -> float:
+    """
+    Переводит тон (0..1) в толщину ленты строго пропорционально фактическому
+    локальному расстоянию между соседними линиями (убирает и белые провалы,
+    и слипание в монолитный чёрный).
+    """
+    local_min = max(0.20, local_step * min_r)
+    gap_reserve = max(min_gap_px, local_step * gap_ratio)
+    local_max = min(local_step * max_r, max(local_min, local_step - gap_reserve))
+    return local_min + (local_max - local_min) * tone
+
+
+def _build_monotonic_relief_field(
+    d_smooth: np.ndarray,
+    xs: np.ndarray,
+    ys: np.ndarray,
+    grid_step: int,
+    cx: float,
+    cy: float,
+    relief_amp: float,
+    depth_weight: float,
+) -> np.ndarray:
+    """
+    Строит скалярное поле f(x, y) = -r + u(r, θ) с гарантированной радиальной
+    монотонностью (∂f/∂r < 0 везде). Это математически исключает локальные
+    максимумы/минимумы (пустые белые «островки» внутри петель) и седловые
+    провалы между волнами волос.
+    """
+    h, w = d_smooth.shape
+    rows, cols = len(ys), len(xs)
+    gs = float(grid_step)
+
+    # Строим регулярную сетку с постоянным шагом grid_step для точной интерполяции в полярные координаты
+    n_reg_y = int(math.ceil((h - 1) / gs)) + 1
+    n_reg_x = int(math.ceil((w - 1) / gs)) + 1
+    ry = np.minimum(np.arange(n_reg_y, dtype=np.float32) * gs, float(h - 1))
+    rx = np.minimum(np.arange(n_reg_x, dtype=np.float32) * gs, float(w - 1))
+    d_reg = d_smooth[np.ix_(np.round(ry).astype(int), np.round(rx).astype(int))]
+    d_center = sample_bilinear(d_smooth, cx, cy)
+    u_cart = relief_amp * (d_reg - d_center)
+
+    r_max = max(
+        math.hypot(cx, cy),
+        math.hypot(w - 1.0 - cx, cy),
+        math.hypot(cx, h - 1.0 - cy),
+        math.hypot(w - 1.0 - cx, h - 1.0 - cy),
+    ) + 4.0
+    n_r = max(32, int(math.ceil(r_max / gs)) + 2)
+    dr = r_max / float(n_r - 1)
+    n_theta = 720
+    thetas = np.linspace(0.0, 2.0 * math.pi, n_theta, endpoint=False, dtype=np.float32)
+    rs = np.linspace(0.0, r_max, n_r, dtype=np.float32)
+    cos_t = np.cos(thetas)[None, :]
+    sin_t = np.sin(thetas)[None, :]
+
+    px = cx + rs[:, None] * cos_t
+    py = cy + rs[:, None] * sin_t
+    u_polar = map_coordinates(
+        u_cart,
+        [py / gs, px / gs],
+        order=1,
+        mode="nearest",
+    ).astype(np.float32)
+    # Мягкое круговое сглаживание перед ограничением наклона убирает лучевые микро-ступеньки
+    u_polar = gaussian_filter1d(u_polar, sigma=1.8, axis=1, mode="wrap")
+
+    dw = max(0.0, min(1.5, depth_weight))
+    # Ограничение производной ∂u/∂r гарантирует ∂f/∂r ∈ [-(1+neg_slope), -(1-pos_slope)] < 0
+    pos_slope = min(0.54, 0.22 + 0.44 * dw)
+    neg_slope = min(0.70, 0.28 + 0.56 * dw)
+    du = np.diff(u_polar, axis=0)
+    du = np.clip(du, -neg_slope * dr, pos_slope * dr)
+
+    u_mono = np.zeros_like(u_polar)
+    u_mono[1:, :] = np.cumsum(du, axis=0)
+    # Повторное круговое сглаживание сохраняет границу производной по выпуклости и убирает шов 0/2π
+    u_mono = gaussian_filter1d(u_mono, sigma=1.4, axis=1, mode="wrap")
+
+    grid_x, grid_y = np.meshgrid(xs, ys)
+    rr = np.hypot(grid_x - cx, grid_y - cy)
+    ang = np.mod(np.arctan2(grid_y - cy, grid_x - cx), 2.0 * math.pi)
+    u_pad = np.pad(u_mono, ((0, 0), (2, 2)), mode="wrap")
+    ir = rr / dr
+    it = ang * (float(n_theta) / (2.0 * math.pi)) + 2.0
+    u_back = map_coordinates(u_pad, [ir, it], order=1, mode="nearest").astype(np.float32)
+    field = (-rr + u_back).astype(np.float32)
+    assert field.shape == (rows, cols)
+    return field
+
+
+def build_contour_ribbons(
+    depth: np.ndarray,
+    darkness: np.ndarray,
+    center: Tuple[float, float],
+    step_px: float,
+    depth_sigma: float,
+    depth_weight: float,
+    min_width_ratio: float,
+    max_width_ratio: float,
+    min_length: float,
+    simplify_tol: float,
+    scale: float,
+) -> List[str]:
+    h, w = depth.shape
+    d_smooth = gaussian_filter(depth, sigma=max(0.5, depth_sigma))
+    cx, cy = center
+
+    grid_step = max(1, min(3, int(round(step_px * 0.28))))
+    sample_step = max(0.8, min(1.8, step_px * 0.18))
+
+    ys = np.arange(0, h, grid_step, dtype=np.float32)
+    xs = np.arange(0, w, grid_step, dtype=np.float32)
+    if ys[-1] != h - 1:
+        ys = np.append(ys, float(h - 1))
+    if xs[-1] != w - 1:
+        xs = np.append(xs, float(w - 1))
+
+    relief_amp = depth_weight * (max(w, h) * 0.22)
+    field = _build_monotonic_relief_field(
+        d_smooth=d_smooth,
+        xs=xs,
+        ys=ys,
+        grid_step=grid_step,
+        cx=cx,
+        cy=cy,
+        relief_amp=relief_amp,
+        depth_weight=depth_weight,
+    )
+
+    # Локальная плотность изолиний |∇field|: пропорционально масштабирует ленты и на сжатых, и на растянутых участках
+    grad_y, grad_x = np.gradient(field, ys, xs)
+    grad_mag = np.hypot(grad_x, grad_y).astype(np.float32)
+    grad_mag = gaussian_filter(grad_mag, sigma=0.9)
+    g_rows, g_cols = grad_mag.shape
+    grad_data = grad_mag.tolist()
+    inv_gs = 1.0 / float(grid_step)
+
+    min_r = max(0.04, min(0.60, min_width_ratio))
+    max_r = max(min_r + 0.08, min(0.85, max_width_ratio))
+
+    s_min, s_max = float(np.min(field)), float(np.max(field))
+    levels = np.arange(s_min + step_px * 0.5, s_max, step_px)
+    dark_data = darkness.tolist()
+    paths: List[str] = []
+
+    for lvl in levels:
+        for pts, is_closed in marching_squares_level(field, float(lvl), float(grid_step)):
+            total_len = sum(
+                math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1])
+                for i in range(1, len(pts))
+            )
+            if is_closed and len(pts) >= 3:
+                total_len += math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1])
+            if total_len < min_length:
+                continue
+
+            smoothed = smooth_polyline(pts, is_closed, passes=1)
+            resampled = resample_polyline(smoothed, is_closed, step=sample_step)
+            clean: Polyline = [resampled[0]]
+            for pt in resampled[1:]:
+                if math.hypot(pt[0] - clean[-1][0], pt[1] - clean[-1][1]) > 1e-3:
+                    clean.append(pt)
+            if is_closed and len(clean) > 2:
+                if math.hypot(clean[-1][0] - clean[0][0], clean[-1][1] - clean[0][1]) < 1e-3:
+                    clean.pop()
+
+            widths: List[float] = []
+            for x, y in clean:
+                tone = sample_bilinear_list(dark_data, w, h, x, y)
+                g_mag = sample_bilinear_list(grad_data, g_cols, g_rows, x * inv_gs, y * inv_gs)
+                # Верхняя граница расширена до 2.3x, чтобы на пологих склонах плеча/щеки не возникали бледные зоны
+                local_step = min(step_px * 2.3, step_px / max(0.38, g_mag))
+                widths.append(_compute_local_ribbon_width(tone, local_step, min_r, max_r))
+
+            d_attr = widths_to_ribbon_d(clean, widths, is_closed, scale, simplify_tol)
+            if d_attr:
+                paths.append(d_attr)
+    return paths
+
+
+# ---------------------------------------------------------------------------
+# Режим 2: Спираль с рельефной деформацией по глубине
+# ---------------------------------------------------------------------------
+
+def build_spiral_ribbons(
+    depth: np.ndarray,
+    darkness: np.ndarray,
+    center: Tuple[float, float],
+    step_px: float,
+    depth_sigma: float,
+    depth_warp: float,
+    invert_warp: bool,
+    min_width_ratio: float,
+    max_width_ratio: float,
+    min_length: float,
+    simplify_tol: float,
+    scale: float,
+) -> List[str]:
+    h, w = depth.shape
+    cx, cy = center
+    d_smooth = gaussian_filter(depth, sigma=max(0.5, depth_sigma))
+    d_center = sample_bilinear(d_smooth, cx, cy)
+    d_data = d_smooth.tolist()
+    dark_data = darkness.tolist()
+
+    min_r = max(0.04, min(0.60, min_width_ratio))
+    max_r = max(min_r + 0.08, min(0.85, max_width_ratio))
+    sample_step = max(0.8, min(1.8, step_px * 0.18))
+    corners = [(0.0, 0.0), (w - 1.0, 0.0), (0.0, h - 1.0), (w - 1.0, h - 1.0)]
+    max_corner = max(math.hypot(px - cx, py - cy) for px, py in corners)
+    warp_px = max(0.0, depth_warp) * step_px
+    warp_sign = 1.0 if invert_warp else -1.0
+    max_radius = max_corner + warp_px + step_px * 2.0
+
+    angle_bins = 360
+    prev_turn_r = [-1e9] * angle_bins
+    pending: deque[Tuple[float, int, float]] = deque()
+    # Двусторонний коридор зазора между соседними витками: ни слипания, ни растянутых белых полос
+    min_gap = max(step_px * 0.52, step_px * max_r * 0.62)
+    max_gap = step_px * 1.72
+
+    margin = step_px * 1.5
+    two_pi = 2.0 * math.pi
+    commit_lag = 0.85 * two_pi
+    r_base = max(0.8, step_px * 0.35)
+    b_step = step_px / two_pi
+    phi = r_base / b_step
+    last_bin: Optional[int] = None
+    last_r = r_base
+
+    segments: List[Tuple[Polyline, List[float]]] = []
+    current: Polyline = []
+    current_gaps: List[float] = []
+
+    while True:
+        rb = b_step * phi
+        if rb > max_radius:
+            break
+
+        while pending and (phi - pending[0][0]) >= commit_lag:
+            _, pbi, pr = pending.popleft()
+            if pr > prev_turn_r[pbi]:
+                prev_turn_r[pbi] = pr
+
+        cos_p, sin_p = math.cos(phi), math.sin(phi)
+        d_val = sample_bilinear_list(d_data, w, h, cx + rb * cos_p, cy + rb * sin_p)
+        r_warped = rb + warp_sign * warp_px * (d_val - d_center)
+
+        bin_idx = int((phi % two_pi) / two_pi * angle_bins) % angle_bins
+        prev_r = prev_turn_r[bin_idx]
+        if prev_r > -1e8:
+            if r_warped < prev_r + min_gap:
+                r_warped = prev_r + min_gap
+            elif r_warped > prev_r + max_gap:
+                r_warped = prev_r + max_gap
+            turn_gap = max(min_gap, min(max_gap, r_warped - prev_r))
+        else:
+            turn_gap = step_px
+
+        if last_bin is None:
+            pending.append((phi, bin_idx, r_warped))
+        else:
+            span = (bin_idx - last_bin) % angle_bins
+            if span == 0 or span >= angle_bins // 2:
+                pending.append((phi, bin_idx, r_warped))
+            else:
+                for step_b in range(1, span + 1):
+                    t_b = step_b / float(span)
+                    bi = (last_bin + step_b) % angle_bins
+                    pending.append((phi, bi, last_r + t_b * (r_warped - last_r)))
+
+        last_bin = bin_idx
+        last_r = r_warped
+
+        x = cx + r_warped * cos_p
+        y = cy + r_warped * sin_p
+        if -margin <= x <= (w - 1.0 + margin) and -margin <= y <= (h - 1.0 + margin):
+            current.append((x, y))
+            current_gaps.append(turn_gap)
+        elif len(current) >= 2:
+            segments.append((current, current_gaps))
+            current = []
+            current_gaps = []
+
+        phi += max(0.0008, min(0.18, sample_step / max(r_warped, step_px * 0.5)))
+
+    if len(current) >= 2:
+        segments.append((current, current_gaps))
+
+    paths: List[str] = []
+    for seg, gaps in segments:
+        total_len = sum(
+            math.hypot(seg[i][0] - seg[i - 1][0], seg[i][1] - seg[i - 1][1])
+            for i in range(1, len(seg))
+        )
+        if total_len < min_length:
+            continue
+        smoothed = smooth_polyline(seg, closed=False, passes=1)
+        clean: Polyline = []
+        clean_gaps: List[float] = []
+        for idx, pt in enumerate(smoothed):
+            if not clean or math.hypot(pt[0] - clean[-1][0], pt[1] - clean[-1][1]) > 1e-3:
+                clean.append(pt)
+                clean_gaps.append(gaps[idx])
+        widths = [
+            _compute_local_ribbon_width(
+                sample_bilinear_list(dark_data, w, h, x, y),
+                local_step,
+                min_r,
+                max_r,
+            )
+            for (x, y), local_step in zip(clean, clean_gaps)
+        ]
+        d_attr = widths_to_ribbon_d(clean, widths, False, scale, simplify_tol)
+        if d_attr:
+            paths.append(d_attr)
+    return paths
+
+
+# ---------------------------------------------------------------------------
+# Режим 3: Классическая двойная штриховка (без выбивания светлых зон кожи)
+# ---------------------------------------------------------------------------
+
+def engraving_line_to_ribbons(
+    line: Polyline,
+    dark_data: List[List[float]],
+    img_w: int,
+    img_h: int,
+    threshold: float,
+    hairline_w: float,
+    max_w: float,
+    gamma: float,
+    min_vis_w: float,
+    sample_step: float,
+    scale: float,
+    simplify_tol: float,
+) -> List[str]:
+    """
+    Разбивает линию тока на ленты переменной толщины.
+    Если задан hairline_w > 0 (для первого слоя), светлая кожа сохраняет тонкие
+    волосяные штрихи и уходит в ноль только на самых ярких зеркальных бликах.
+    """
+    pts = resample_polyline(line, closed=False, step=sample_step)
+    if len(pts) < 2:
+        return []
+
+    denom = max(0.08, 1.0 - threshold)
+    widths: List[float] = []
+    for x, y in pts:
+        d = sample_bilinear_list(dark_data, img_w, img_h, x, y)
+        if d <= threshold:
+            widths.append(0.0)
+        else:
+            t = min(1.0, (d - threshold) / denom)
+            w_val = hairline_w + (max_w - hairline_w) * (t ** max(0.25, gamma))
+            widths.append(w_val)
+
+    out_paths: List[str] = []
+    n = len(pts)
+
+    # Точечный разрыв только на самых резких изгибах (устраняет размазанные веера без белых «дыр» на кадре)
+    if sample_step > 0.0 and n >= 6:
+        win_px = max(4.5, min(8.5, sample_step * 6.0))
+        half_w = max(2, int(round(0.5 * win_px / max(0.35, sample_step))))
+        cos_bend = math.cos(math.radians(30.0))
+        dirs: List[Tuple[float, float]] = []
+        for idx in range(n - 1):
+            dx = pts[idx + 1][0] - pts[idx][0]
+            dy = pts[idx + 1][1] - pts[idx][1]
+            ln = math.hypot(dx, dy)
+            dirs.append((dx / ln, dy / ln) if ln > 1e-6 else (1.0, 0.0))
+        if len(dirs) > 2 * half_w:
+            break_mask = [False] * n
+            for idx in range(half_w, len(dirs) - half_w):
+                d1 = dirs[idx - half_w]
+                d2 = dirs[idx + half_w]
+                if d1[0] * d2[0] + d1[1] * d2[1] < cos_bend:
+                    break_mask[idx] = True
+                    if idx + 1 < n:
+                        break_mask[idx + 1] = True
+            for idx in range(n):
+                if break_mask[idx]:
+                    widths[idx] = 0.0
+
+    i = 0
+    while i < n:
+        if widths[i] < min_vis_w:
+            i += 1
+            continue
+        j = i
+        while j < n and widths[j] >= min_vis_w:
+            j += 1
+        s_idx = max(0, i - 1)
+        e_idx = min(n, j + 1)
+        sub_pts = pts[s_idx:e_idx]
+        sub_w = list(widths[s_idx:e_idx])
+        if len(sub_pts) >= 3:
+            taper_len = min(4, len(sub_w) // 2)
+            for k in range(taper_len):
+                factor = math.sin((k + 0.15) / float(taper_len + 0.5) * (math.pi * 0.5))
+                sub_w[k] *= factor
+                sub_w[-(k + 1)] *= factor
+            if s_idx > 0 or not (
+                sub_pts[0][0] <= 1.2
+                or sub_pts[0][0] >= img_w - 2.2
+                or sub_pts[0][1] <= 1.2
+                or sub_pts[0][1] >= img_h - 2.2
+            ):
+                sub_w[0] = 0.0
+            if e_idx < n or not (
+                sub_pts[-1][0] <= 1.2
+                or sub_pts[-1][0] >= img_w - 2.2
+                or sub_pts[-1][1] <= 1.2
+                or sub_pts[-1][1] >= img_h - 2.2
+            ):
+                sub_w[-1] = 0.0
+            d_attr = widths_to_ribbon_d(sub_pts, sub_w, False, scale, simplify_tol)
+            if d_attr:
+                out_paths.append(d_attr)
+        i = j + 1
+    return out_paths
+
+
+def build_engraving_ribbons(
+    lum: np.ndarray,
+    depth: np.ndarray,
+    darkness: np.ndarray,
+    step_px: float,
+    depth_sigma: float,
+    flow_sigma: float,
+    flow_mix: float,
+    cross_angle_deg: float,
+    primary_threshold: float,
+    cross_threshold: float,
+    hairline_ratio: float,
+    triple_hatch: bool,
+    max_w_ratio: float,
+    gamma: float,
+    min_length: float,
+    max_steps: int,
+    simplify_tol: float,
+    scale: float,
+    rng: random.Random,
+) -> List[Tuple[str, List[str]]]:
+    h, w = lum.shape
+    eff_flow = max(8.0, flow_sigma)
+    eff_depth = max(8.0, depth_sigma)
+    theta_etf, _, _, _, _ = compute_structure_tensor_flow(lum, flow_sigma=eff_flow)
+    theta_depth, _, _, _, _ = compute_depth_contour_field(
+        depth, depth_sigma=eff_depth, smooth_sigma=max(12.0, eff_flow * 1.15)
+    )
+    # Макро-сглаживание итогового поля; в зонах конфликта направлений плавно опираемся на глубину без пустых дыр
+    macro_smooth = max(10.0, min(42.0, eff_flow * 0.9))
+    theta_1, field_strength = blend_orientation_fields_with_strength(
+        theta_depth,
+        theta_etf,
+        np.full_like(lum, float(np.clip(flow_mix, 0.0, 1.0))),
+        smooth_sigma=macro_smooth,
+    )
+    low_coh = np.clip((0.42 - field_strength) / 0.42, 0.0, 1.0)
+    if float(np.max(low_coh)) > 1e-3:
+        theta_1 = blend_orientation_fields(
+            theta_1, theta_depth, 1.0 - 0.85 * low_coh, smooth_sigma=4.0
+        )
+
+    cross_rad = math.radians(max(15.0, min(75.0, cross_angle_deg)))
+    theta_2 = (theta_1 + cross_rad).astype(np.float32)
+
+    step_size = max(0.75, min(2.4, step_px * 0.32))
+    sample_step = max(0.65, min(1.8, step_px * 0.25))
+    max_w = step_px * max(0.2, min(0.95, max_w_ratio))
+    hairline_w = step_px * max(0.0, min(0.25, hairline_ratio))
+    min_vis_w = max(0.06, step_px * 0.018)
+    dark_data = darkness.tolist()
+
+    # Первый слой использует мягкую волосяную основу в светах; второй — строгий порог только в тенях
+    specs: List[Tuple[str, np.ndarray, float, float, float, Optional[List[List[float]]]]] = [
+        ("layer-1-primary", theta_1, primary_threshold, 1.0, hairline_w, None),
+        ("layer-2-secondary", theta_2, cross_threshold, 1.05, 0.0, dark_data),
+    ]
+    if triple_hatch:
+        theta_3 = (theta_1 - cross_rad).astype(np.float32)
+        specs.append(
+            ("layer-3-tertiary", theta_3, min(0.88, cross_threshold + 0.34), 1.15, 0.0, dark_data)
+        )
+
+    layers_out: List[Tuple[str, List[str]]] = []
+    for layer_id, field, thr, sp_mult, layer_hairline, mask_src in specs:
+        layer_spacing = step_px * sp_mult
+        grid = SpatialHash(w, h, max(2.0, layer_spacing))
+        trace_mask_thr = max(0.0, thr - 0.06) if mask_src is not None else 0.0
+        raw_lines = trace_uniform_streamlines(
+            theta=field,
+            spacing=layer_spacing,
+            grid=grid,
+            seed_points=None,
+            mask_data=mask_src,
+            mask_threshold=trace_mask_thr,
+            seed_ratio=0.82,
+            test_ratio=0.56,
+            step_size=step_size,
+            min_length=max(min_length, step_px * 1.4),
+            max_steps=max_steps,
+            rng=rng,
+        )
+        # Дозаполняем возможные редкие пустоты короткими штрихами в первом слое для ровной частоты
+        if mask_src is None:
+            gap_lines = trace_uniform_streamlines(
+                theta=field,
+                spacing=layer_spacing,
+                grid=grid,
+                seed_points=None,
+                mask_data=None,
+                mask_threshold=0.0,
+                seed_ratio=0.78,
+                test_ratio=0.52,
+                step_size=step_size,
+                min_length=max(2.2, step_px * 0.9),
+                max_steps=max_steps,
+                rng=rng,
+            )
+            raw_lines.extend(gap_lines)
+        ribbons: List[str] = []
+        for ln in raw_lines:
+            ribbons.extend(
+                engraving_line_to_ribbons(
+                    line=ln,
+                    dark_data=dark_data,
+                    img_w=w,
+                    img_h=h,
+                    threshold=thr,
+                    hairline_w=layer_hairline,
+                    max_w=max_w,
+                    gamma=gamma if layer_hairline > 0 else max(0.95, gamma + 0.15),
+                    min_vis_w=min_vis_w,
+                    sample_step=sample_step,
+                    scale=scale,
+                    simplify_tol=simplify_tol,
+                )
+            )
+        print(f"      {layer_id}: {len(ribbons)} штрихов")
+        layers_out.append((layer_id, ribbons))
+
+    return layers_out
+
+
+# ---------------------------------------------------------------------------
+# Режим 4: Плоттерный (ETF + штрих-пунктирная модуляция + контуры)
+# ---------------------------------------------------------------------------
+
+def extract_contour_seeds(
+    grad_x: np.ndarray,
+    grad_y: np.ndarray,
+    percentile: float,
+) -> List[Point]:
+    h, w = grad_x.shape
+    mag = np.hypot(grad_x, grad_y)
+    thr = float(np.percentile(mag, max(50.0, min(99.5, percentile))))
+    if thr < 1e-6:
+        return []
+
+    candidates: List[Tuple[float, float, float]] = []
+    for y in range(1, h - 1):
+        for x in range(1, w - 1):
+            m = float(mag[y, x])
+            if m < thr:
+                continue
+            gx, gy = float(grad_x[y, x]), float(grad_y[y, x])
+            ang = (math.degrees(math.atan2(gy, gx)) + 180.0) % 180.0
+            if ang < 22.5 or ang >= 157.5:
+                m1, m2 = float(mag[y, x - 1]), float(mag[y, x + 1])
+            elif ang < 67.5:
+                m1, m2 = float(mag[y - 1, x - 1]), float(mag[y + 1, x + 1])
+            elif ang < 112.5:
+                m1, m2 = float(mag[y - 1, x]), float(mag[y + 1, x])
+            else:
+                m1, m2 = float(mag[y - 1, x + 1]), float(mag[y + 1, x - 1])
+            if m >= m1 and m >= m2:
+                candidates.append((m, float(x), float(y)))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return [(x, y) for _, x, y in candidates]
+
+
+def dash_modulate_line(
+    line: Polyline,
+    dark_data: List[List[float]],
+    img_w: int,
+    img_h: int,
+    cycle_len: float,
+    solid_threshold: float,
+    min_dash_len: float,
+    rng: random.Random,
+    detail_data: Optional[List[List[float]]] = None,
+) -> List[Polyline]:
+    pts = resample_polyline(line, closed=False, step=1.0)
+    if len(pts) < 2:
+        return []
+
+    out: List[Polyline] = []
+    pen_down = rng.random() < 0.5
+    accum = rng.random() * (cycle_len * 0.6)
+    cur_seg: Polyline = []
+
+    for i, (x, y) in enumerate(pts):
+        d = sample_bilinear_list(dark_data, img_w, img_h, x, y)
+        det = sample_bilinear_list(detail_data, img_w, img_h, x, y) if detail_data is not None else 0.0
+        # В деталях укорачиваем цикл штрихов на коже, но не осветляем глубокие тени (зрачок, ресницы, брови)
+        local_cycle = cycle_len / (1.0 + 1.15 * det)
+        local_min_dash = max(0.9, min_dash_len / (1.0 + 0.55 * det))
+        eff_solid = max(0.45, solid_threshold - (0.04 if d > 0.74 else 0.0))
+
+        if d >= eff_solid:
+            if not pen_down:
+                pen_down = True
+                accum = 0.0
+            cur_seg.append((x, y))
+            continue
+
+        ratio = max(0.0, min(1.0, d / max(0.1, eff_solid)))
+        dash_target = max(local_min_dash, local_cycle * (0.14 + 0.78 * (ratio ** 0.9)))
+        gap_floor = max(1.1, 1.6 / (1.0 + 0.4 * det))
+        gap_target = max(gap_floor, local_cycle * (0.86 - 0.70 * (ratio ** 0.9)))
+        step_d = math.hypot(x - pts[i - 1][0], y - pts[i - 1][1]) if i > 0 else 0.0
+        accum += step_d
+
+        if pen_down:
+            cur_seg.append((x, y))
+            if accum >= dash_target:
+                if len(cur_seg) >= 2:
+                    out.append(cur_seg)
+                cur_seg = []
+                pen_down = False
+                accum = 0.0
+        elif accum >= gap_target:
+            pen_down = True
+            accum = 0.0
+            cur_seg = [(x, y)]
+
+    if len(cur_seg) >= 2:
+        out.append(cur_seg)
+    return out
+
+
+def sort_polylines_nearest(lines: List[Polyline]) -> List[Polyline]:
+    n = len(lines)
+    if n <= 2:
+        return lines
+    remaining = list(range(n))
+    starts = [ln[0] for ln in lines]
+    ends = [ln[-1] for ln in lines]
+    ordered: List[Polyline] = []
+    cur_idx = remaining.pop(0)
+    ordered.append(lines[cur_idx])
+    cur_x, cur_y = ends[cur_idx]
+
+    while remaining:
+        best_pos = 0
+        best_reverse = False
+        best_d2 = float("inf")
+        for pos, idx in enumerate(remaining):
+            sx, sy = starts[idx]
+            ds = (sx - cur_x) ** 2 + (sy - cur_y) ** 2
+            if ds < best_d2:
+                best_d2 = ds
+                best_pos = pos
+                best_reverse = False
+            ex, ey = ends[idx]
+            de = (ex - cur_x) ** 2 + (ey - cur_y) ** 2
+            if de < best_d2:
+                best_d2 = de
+                best_pos = pos
+                best_reverse = True
+        nxt_idx = remaining.pop(best_pos)
+        ln = lines[nxt_idx]
+        if best_reverse:
+            ln = list(reversed(ln))
+        ordered.append(ln)
+        cur_x, cur_y = ln[-1]
+    return ordered
+
+
+def build_plotter_layers(
+    lum: np.ndarray,
+    depth: np.ndarray,
+    darkness: np.ndarray,
+    step_px: float,
+    depth_sigma: float,
+    flow_sigma: float,
+    dash_cycle_mult: float,
+    solid_threshold: float,
+    use_contours: bool,
+    contour_percentile: float,
+    use_shadow_fill: bool,
+    use_sort: bool,
+    min_length: float,
+    max_steps: int,
+    simplify_tol: float,
+    rng: random.Random,
+) -> Tuple[List[Tuple[str, List[Polyline]]], np.ndarray, np.ndarray, np.ndarray]:
+    h, w = lum.shape
+    # Более плавный ETF для штриховки убирает концентрическую закрутку вокруг бликов зрачка
+    theta_shade_etf, coherence, energy, _, _ = compute_structure_tensor_flow(
+        lum, flow_sigma=max(2.6, flow_sigma * 1.35), grad_sigma=1.15
+    )
+    # Отдельный сглаженный градиент для контуров отсекает двойную «обводку» бровей и колючие петли ресниц
+    theta_contour_etf, _, _, cgx, cgy = compute_structure_tensor_flow(
+        lum, flow_sigma=max(2.0, flow_sigma), grad_sigma=1.6
+    )
+    theta_depth, nx, ny, nz, _ = compute_depth_contour_field(
+        depth, depth_sigma=max(1.2, depth_sigma), smooth_sigma=4.8
+    )
+
+    # В местах с низкой связностью (круглая радужка, блики) сильнее опираемся на форму глубины
+    w_img = np.clip(energy * 1.15, 0.0, 1.0) * (0.20 + 0.80 * coherence) * coherence
+    theta_flow = blend_orientation_fields(theta_shade_etf, theta_depth, w_img, smooth_sigma=2.2)
+
+    dark_data = darkness.tolist()
+    edge_mag = np.hypot(cgx, cgy)
+    det_p92 = float(np.percentile(edge_mag, 92.0))
+    detail_norm = np.clip(edge_mag / (det_p92 + 1e-6), 0.0, 1.0)
+    detail_norm = gaussian_filter(detail_norm, sigma=1.2).astype(np.float32)
+    detail_data = detail_norm.tolist()
+
+    step_size = max(0.8, min(1.8, step_px * 0.25))
+    cycle_len = max(4.0, step_px * max(1.1, dash_cycle_mult))
+    min_dash_len = max(1.0, step_px * 0.20)
+
+    layers_out: List[Tuple[str, List[Polyline]]] = []
+
+    print("[3/4] Трассировка линий ETF, теневой перекрёстный штрих и крупные контуры...")
+    primary_grid = SpatialHash(w, h, max(2.0, step_px))
+    base_lines = trace_uniform_streamlines(
+        theta=theta_flow,
+        spacing=step_px,
+        grid=primary_grid,
+        seed_points=None,
+        mask_data=None,
+        mask_threshold=0.0,
+        seed_ratio=0.80,
+        test_ratio=0.56,
+        step_size=step_size,
+        min_length=max(min_length, step_px * 1.0),
+        max_steps=max_steps,
+        rng=rng,
+    )
+    if use_sort and len(base_lines) <= 4000:
+        base_lines = sort_polylines_nearest(base_lines)
+    dashed_primary: List[Polyline] = []
+    for ln in base_lines:
+        for seg in dash_modulate_line(
+            ln, dark_data, w, h, cycle_len, solid_threshold, min_dash_len, rng, detail_data=detail_data
+        ):
+            dashed_primary.append(rdp_simplify(seg, simplify_tol))
+    print(f"      layer-1-etf-shading: {len(dashed_primary)} штрихов")
+    layers_out.append(("layer-1-etf-shading", dashed_primary))
+
+    if use_shadow_fill:
+        # Плотный проход в глубоких тенях (зрачки, корни ресниц, брови, ноздри) с собственной сеткой
+        shadow_sp = max(1.7, step_px * 0.44)
+        shadow_grid = SpatialHash(w, h, shadow_sp)
+        shadow_thr = max(0.56, solid_threshold - 0.10)
+        shadow_lines = trace_uniform_streamlines(
+            theta=theta_flow,
+            spacing=shadow_sp,
+            grid=shadow_grid,
+            seed_points=None,
+            mask_data=dark_data,
+            mask_threshold=shadow_thr,
+            seed_ratio=0.84,
+            test_ratio=0.58,
+            step_size=max(0.65, step_size * 0.78),
+            min_length=max(2.6, step_px * 0.65),
+            max_steps=max_steps,
+            rng=rng,
+        )
+        shadow_simp = [rdp_simplify(ln, simplify_tol) for ln in shadow_lines]
+        if use_sort and len(shadow_simp) <= 3500:
+            shadow_simp = sort_polylines_nearest(shadow_simp)
+        print(f"      layer-2-shadow-fill: {len(shadow_simp)} штрихов")
+        layers_out.append(("layer-2-shadow-fill", shadow_simp))
+
+        # Короткий перекрёстный штрих только в самых тёмных акцентах для тонального объёма без рамок
+        deep_sp = max(1.8, step_px * 0.50)
+        deep_grid = SpatialHash(w, h, deep_sp)
+        theta_cross = (theta_flow + math.radians(52.0)).astype(np.float32)
+        deep_lines = trace_uniform_streamlines(
+            theta=theta_cross,
+            spacing=deep_sp,
+            grid=deep_grid,
+            seed_points=None,
+            mask_data=dark_data,
+            mask_threshold=min(0.88, max(0.72, solid_threshold + 0.08)),
+            seed_ratio=0.84,
+            test_ratio=0.58,
+            step_size=max(0.65, step_size * 0.78),
+            min_length=max(2.4, step_px * 0.6),
+            max_steps=max(40, int(round(max_steps * 0.35))),
+            rng=rng,
+        )
+        deep_simp = [rdp_simplify(ln, simplify_tol) for ln in deep_lines]
+        if use_sort and len(deep_simp) <= 3000:
+            deep_simp = sort_polylines_nearest(deep_simp)
+        print(f"      layer-2b-deep-cross: {len(deep_simp)} штрихов")
+        layers_out.append(("layer-2b-deep-cross", deep_simp))
+
+    if use_contours:
+        edge_seeds = extract_contour_seeds(cgx, cgy, contour_percentile)
+        edge_thr = float(np.percentile(edge_mag, max(50.0, contour_percentile - 4.0)))
+        edge_mask = (edge_mag / (edge_thr + 1e-6)).tolist()
+        contour_spacing = max(2.8, step_px * 0.95)
+        contour_grid = SpatialHash(w, h, contour_spacing)
+        contour_lines = trace_uniform_streamlines(
+            theta=theta_contour_etf,
+            spacing=contour_spacing,
+            grid=contour_grid,
+            seed_points=edge_seeds[:14000],
+            mask_data=edge_mask,
+            mask_threshold=0.82,
+            seed_ratio=0.88,
+            test_ratio=0.64,
+            step_size=max(0.8, step_size * 0.85),
+            min_length=max(7.0, step_px * 1.6),
+            max_steps=max_steps,
+            rng=rng,
+            max_turn_deg=32.0,
+            turn_window_px=max(5.0, step_px * 1.3),
+        )
+        contour_simp = [rdp_simplify(ln, simplify_tol) for ln in contour_lines]
+        if use_sort and len(contour_simp) <= 3000:
+            contour_simp = sort_polylines_nearest(contour_simp)
+        print(f"      layer-3-contours: {len(contour_simp)} контуров")
+        layers_out.append(("layer-3-contours", contour_simp))
+
+    return layers_out, nx, ny, nz
+
+
+# ---------------------------------------------------------------------------
+# Запись SVG (пиксели по умолчанию, миллиметры при указании --width-mm)
+# ---------------------------------------------------------------------------
+
+def _svg_header_dims(img_w: int, img_h: int, width_mm: Optional[float]) -> Tuple[str, str, float, float]:
+    if width_mm is not None and width_mm > 0:
+        scale = width_mm / float(img_w)
+        h_val = img_h * scale
+        return f"{width_mm:.2f}mm", f"{h_val:.2f}mm", scale, h_val
+    return f"{img_w}", f"{img_h}", 1.0, float(img_h)
+
+
+def write_ribbon_svg(
+    output_path: Path,
+    layers: Sequence[Tuple[str, Sequence[str]]],
+    img_w: int,
+    img_h: int,
+    width_mm: Optional[float],
+    fill_color: str,
+    bg_color: str,
+    transparent_bg: bool,
+) -> int:
+    w_attr, h_attr, scale, h_view = _svg_header_dims(img_w, img_h, width_mm)
+    w_view = img_w * scale
+    total = 0
+
+    out: List[str] = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" '
+            f'width="{w_attr}" height="{h_attr}" '
+            f'viewBox="0 0 {w_view:.2f} {h_view:.2f}">'
+        ),
+        "  <defs>",
+        (
+            f'    <clipPath id="frame">'
+            f'<rect x="0" y="0" width="{w_view:.2f}" height="{h_view:.2f}"/>'
+            f"</clipPath>"
+        ),
+        "  </defs>",
+    ]
+    if not transparent_bg:
+        out.append(
+            f'  <rect x="0" y="0" width="{w_view:.2f}" height="{h_view:.2f}" '
+            f"fill={quoteattr(bg_color)}/>"
+        )
+    out.append(
+        f'  <g clip-path="url(#frame)" fill={quoteattr(fill_color)} '
+        f'fill-rule="evenodd" stroke="none">'
+    )
+    for layer_id, paths in layers:
+        if not paths:
+            continue
+        out.append(f"    <g id={quoteattr(layer_id)}>")
+        for d_attr in paths:
+            out.append(f'      <path d="{d_attr}"/>')
+            total += 1
+        out.append("    </g>")
+    out.append("  </g>")
+    out.append("</svg>")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return total
+
+
+def write_plotter_svg(
+    output_path: Path,
+    layers: Sequence[Tuple[str, List[Polyline]]],
+    img_w: int,
+    img_h: int,
+    width_mm: Optional[float],
+    pen_width: float,
+    pen_width_mm: Optional[float],
+    stroke_color: str,
+    bg_color: str,
+    transparent_bg: bool,
+) -> Tuple[int, int]:
+    w_attr, h_attr, scale, h_view = _svg_header_dims(img_w, img_h, width_mm)
+    w_view = img_w * scale
+    if width_mm is not None and width_mm > 0 and pen_width_mm is not None:
+        stroke_w = pen_width_mm
+    else:
+        stroke_w = pen_width * scale
+
+    total_paths = 0
+    total_points = 0
+    out: List[str] = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" '
+            f'width="{w_attr}" height="{h_attr}" '
+            f'viewBox="0 0 {w_view:.2f} {h_view:.2f}">'
+        ),
+    ]
+    if not transparent_bg and width_mm is None:
+        out.append(
+            f'  <rect x="0" y="0" width="{w_view:.2f}" height="{h_view:.2f}" '
+            f"fill={quoteattr(bg_color)}/>"
+        )
+    out.append(
+        f'  <g fill="none" stroke={quoteattr(stroke_color)} '
+        f'stroke-width="{stroke_w:.3f}" '
+        f'stroke-linecap="round" stroke-linejoin="round">'
+    )
+    for layer_id, polylines in layers:
+        if not polylines:
+            continue
+        out.append(f"    <g id={quoteattr(layer_id)}>")
+        for poly in polylines:
+            if len(poly) < 2:
+                continue
+            coords = [f"{px * scale:.2f} {py * scale:.2f}" for px, py in poly]
+            out.append(f'      <path d="M {" L ".join(coords)}"/>')
+            total_paths += 1
+            total_points += len(poly)
+        out.append("    </g>")
+    out.append("  </g>")
+    out.append("</svg>")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return total_paths, total_points
+
+
+def main() -> None:
+    args = parse_args()
+    resolve_style_defaults(args)
+
+    input_path = Path(args.input)
+    output_path = Path(args.output)
+    if not input_path.is_file():
+        print(f"Ошибка: файл '{input_path}' не найден.", file=sys.stderr)
+        sys.exit(1)
+
+    image = load_image_resized(str(input_path), args.max_size)
+    w, h = image.size
+    _, _, scale, _ = _svg_header_dims(w, h, args.width_mm)
+
+    # Шаг 1. Получаем карту глубины
+    if args.depth_map:
+        print(f"[1/4] Загрузка готовой карты глубины '{args.depth_map}'...")
+        raw_depth = load_depth_map(args.depth_map, (w, h))
+    else:
+        raw_depth = estimate_depth(image, args.model, args.device)
+    depth = normalize_depth(raw_depth, invert=args.invert_depth)
+
+    lum = compute_luminance(image)
+    step_px = resolve_step_value(args, lum, depth)
+
+    # Масштабируем сглаживание поля под размер изображения (особенно важно для engraving)
+    min_dim = float(min(w, h))
+    if args.depth_sigma is None:
+        args.depth_sigma = max(12.0, min_dim * 0.020)
+    if args.flow_sigma is None:
+        args.flow_sigma = max(14.0, min_dim * 0.022)
+    if args.max_steps is None:
+        diag = math.hypot(w, h)
+        if args.style == "engraving":
+            est_step_size = max(0.75, min(2.4, step_px * 0.32))
+            args.max_steps = max(260, int(math.ceil(0.85 * diag / est_step_size)))
+        else:
+            est_step_size = max(0.8, min(1.8, step_px * 0.25))
+            args.max_steps = max(220, int(math.ceil(0.55 * diag / est_step_size)))
+
+    print(f"Режим: {args.style} | Шаг: {step_px:.1f} px | Размер: {w}x{h} px")
+
+    depth_smooth = gaussian_filter(depth, sigma=max(0.5, args.depth_sigma))
+    depth_edge = compute_depth_edge(depth_smooth)
+    darkness = compute_sharp_darkness(
+        lum=lum,
+        depth_edge=depth_edge,
+        tone_sigma=args.tone_sigma,
+        sharpen=args.sharpen,
+        contrast=args.contrast,
+        gamma=args.gamma,
+        edge_boost=args.edge_boost,
+        tone_corridor=(args.style in ("contour", "spiral")),
+    )
+    rng = random.Random(args.seed)
+
+    if args.style in ("contour", "spiral"):
+        center = detect_focal_center(depth, args.center)
+        print(f"[2/4] Подготовка поля и фокуса ({center[0]:.1f}, {center[1]:.1f})...")
+        if args.save_maps:
+            save_debug_maps(output_path, depth, darkness)
+
+        if args.style == "contour":
+            print("[3/4] Извлечение монотонных изолиний глубины и построение лент...")
+            paths = build_contour_ribbons(
+                depth=depth,
+                darkness=darkness,
+                center=center,
+                step_px=step_px,
+                depth_sigma=args.depth_sigma,
+                depth_weight=args.depth_weight,
+                min_width_ratio=args.min_width_ratio,
+                max_width_ratio=args.max_width_ratio,
+                min_length=args.min_length,
+                simplify_tol=args.simplify_tol,
+                scale=scale,
+            )
+            layers = [("layer-contour", paths)]
+        else:
+            print("[3/4] Построение спирали с рельефной деформацией и лент...")
+            paths = build_spiral_ribbons(
+                depth=depth,
+                darkness=darkness,
+                center=center,
+                step_px=step_px,
+                depth_sigma=args.depth_sigma,
+                depth_warp=args.depth_warp,
+                invert_warp=args.invert_warp,
+                min_width_ratio=args.min_width_ratio,
+                max_width_ratio=args.max_width_ratio,
+                min_length=args.min_length,
+                simplify_tol=args.simplify_tol,
+                scale=scale,
+            )
+            layers = [("layer-spiral", paths)]
+
+        print(f"[4/4] Сохранение SVG в '{output_path}'...")
+        total = write_ribbon_svg(
+            output_path, layers, w, h, args.width_mm, args.stroke_color, args.bg_color, args.transparent_bg
+        )
+        size_kb = os.path.getsize(output_path) / 1024.0
+        print(f"Готово: {total} лент, {size_kb:.1f} КБ.")
+        return
+
+    if args.style == "engraving":
+        print("[2/4] Расчет гибридного поля для двойной гравюрной штриховки...")
+        if args.save_maps:
+            save_debug_maps(output_path, depth, darkness)
+
+        print("[3/4] Построение двухслойных штрихов с мягкой прорисовкой светов...")
+        layers = build_engraving_ribbons(
+            lum=lum,
+            depth=depth,
+            darkness=darkness,
+            step_px=step_px,
+            depth_sigma=args.depth_sigma,
+            flow_sigma=args.flow_sigma,
+            flow_mix=args.flow_mix,
+            cross_angle_deg=args.cross_angle,
+            primary_threshold=args.primary_threshold,
+            cross_threshold=args.cross_threshold,
+            hairline_ratio=args.hairline_ratio,
+            triple_hatch=args.triple_hatch,
+            max_w_ratio=args.max_width_ratio,
+            gamma=args.gamma,
+            min_length=args.min_length,
+            max_steps=args.max_steps,
+            simplify_tol=args.simplify_tol,
+            scale=scale,
+            rng=rng,
+        )
+        print(f"[4/4] Сохранение SVG в '{output_path}'...")
+        total = write_ribbon_svg(
+            output_path, layers, w, h, args.width_mm, args.stroke_color, args.bg_color, args.transparent_bg
+        )
+        size_kb = os.path.getsize(output_path) / 1024.0
+        print(f"Готово: {total} штрихов, {size_kb:.1f} КБ.")
+        return
+
+    # Режим 4: plotter (ETF + штрих-пунктир + контуры)
+    print("[2/4] Построение поля направлений (ETF + глубина) и контуров...")
+    layers_p, nx, ny, nz = build_plotter_layers(
+        lum=lum,
+        depth=depth,
+        darkness=darkness,
+        step_px=step_px,
+        depth_sigma=args.depth_sigma,
+        flow_sigma=args.flow_sigma,
+        dash_cycle_mult=args.dash_cycle,
+        solid_threshold=args.solid_threshold,
+        use_contours=not args.no_contours,
+        contour_percentile=args.contour_percentile,
+        use_shadow_fill=not args.no_shadow_fill,
+        use_sort=not args.no_sort,
+        min_length=args.min_length,
+        max_steps=args.max_steps,
+        simplify_tol=args.simplify_tol,
+        rng=rng,
+    )
+    if args.save_maps:
+        save_debug_maps(output_path, depth, darkness, nx, ny, nz)
+
+    print(f"[4/4] Сохранение SVG в '{output_path}'...")
+    total_paths, total_points = write_plotter_svg(
+        output_path=output_path,
+        layers=layers_p,
+        img_w=w,
+        img_h=h,
+        width_mm=args.width_mm,
+        pen_width=args.pen_width,
+        pen_width_mm=args.pen_width_mm,
+        stroke_color=args.stroke_color,
+        bg_color=args.bg_color,
+        transparent_bg=args.transparent_bg,
+    )
+    size_kb = os.path.getsize(output_path) / 1024.0
+    print(f"Готово: {total_paths} линий, {total_points} узлов, {size_kb:.1f} КБ.")
+
+
+if __name__ == "__main__":
+    main()

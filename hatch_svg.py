@@ -37,14 +37,16 @@ import math
 import os
 import pickle
 import random
+import re
 import shutil
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 from xml.sax.saxutils import quoteattr
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageChops, ImageColor, ImageDraw
 from scipy.ndimage import convolve, gaussian_filter, gaussian_filter1d, map_coordinates, maximum_filter
 
 Point = Tuple[float, float]
@@ -356,6 +358,19 @@ Tip on --step (alias --spacing, in pixels at ~1024 px side):
         "--transparent-bg",
         action="store_true",
         help=t("Do not emit a background <rect> element.", "Не добавлять фоновый прямоугольник <rect> в SVG."),
+    )
+    g_svg.add_argument(
+        "--save-png",
+        "--png",
+        dest="save_png",
+        action="store_true",
+        help=t("Also render a raster PNG file next to the SVG (for sharing in messengers/social media).", "Также сохранить растровый PNG рядом с SVG (для соцсетей и мессенджеров)."),
+    )
+    g_svg.add_argument(
+        "--png-scale",
+        type=float,
+        default=2.0,
+        help=t("PNG resolution multiplier relative to processed size (default: 2.0).", "Множитель разрешения PNG относительно рабочего размера (по умолчанию: 2.0)."),
     )
 
     g_cache = parser.add_argument_group(t("Disk cache (automatic by image SHA-256)", "Дисковый кэш (авто по SHA-256 изображения)"))
@@ -3504,6 +3519,207 @@ def write_plotter_svg(
     return total_paths, total_points
 
 
+_SVG_SUBPATH_RE = re.compile(r"M([^M]+)")
+_SVG_NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _parse_svg_color_rgb(color_str: Optional[str]) -> Optional[Tuple[int, int, int]]:
+    if not color_str:
+        return None
+    s = color_str.strip().lower()
+    if not s or s == "none":
+        return None
+    try:
+        rgb = ImageColor.getrgb(s)
+        return int(rgb[0]), int(rgb[1]), int(rgb[2])
+    except Exception:
+        return (17, 17, 17)
+
+
+def _parse_svg_path_subpaths(d_attr: str, sx: float, sy: float) -> List[List[Tuple[float, float]]]:
+    subpaths: List[List[Tuple[float, float]]] = []
+    for match in _SVG_SUBPATH_RE.finditer(d_attr):
+        nums = _SVG_NUM_RE.findall(match.group(1))
+        if len(nums) >= 4:
+            pts = [
+                (float(nums[i]) * sx, float(nums[i + 1]) * sy)
+                for i in range(0, len(nums) - 1, 2)
+            ]
+            subpaths.append(pts)
+    return subpaths
+
+
+def _draw_evenodd_subpaths(
+    mask: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    subpaths: List[List[Tuple[float, float]]],
+) -> None:
+    if len(subpaths) == 1:
+        pts = subpaths[0]
+        if len(pts) >= 3:
+            draw.polygon(pts, fill=255)
+        return
+
+    mw, mh = mask.size
+    xs = [p[0] for sp in subpaths for p in sp]
+    ys = [p[1] for sp in subpaths for p in sp]
+    if not xs or not ys:
+        return
+    x0 = max(0, int(math.floor(min(xs))) - 1)
+    y0 = max(0, int(math.floor(min(ys))) - 1)
+    x1 = min(mw, int(math.ceil(max(xs))) + 2)
+    y1 = min(mh, int(math.ceil(max(ys))) + 2)
+    bw, bh = x1 - x0, y1 - y0
+    if bw <= 0 or bh <= 0:
+        return
+
+    acc = Image.new("1", (bw, bh), 0)
+    tmp = Image.new("1", (bw, bh), 0)
+    tdraw = ImageDraw.Draw(tmp)
+    for sp in subpaths:
+        if len(sp) < 3:
+            continue
+        tdraw.rectangle((0, 0, bw - 1, bh - 1), fill=0)
+        shifted = [(px - x0, py - y0) for px, py in sp]
+        tdraw.polygon(shifted, fill=1)
+        acc = ImageChops.logical_xor(acc, tmp)
+    mask.paste(255, (x0, y0), acc)
+
+
+def render_svg_to_png(
+    svg_path: Path,
+    png_path: Path,
+    img_w: int,
+    img_h: int,
+    png_scale: float = 2.0,
+    transparent_bg: bool = False,
+    bg_color: str = "#ffffff",
+) -> Tuple[int, int]:
+    """
+    Pure-Pillow supersampled SVG-to-PNG exporter (no Cairo native DLLs required).
+    Supports evenodd ring holes, translucent pencil/marker layers, round-cap strokes,
+    per-layer colors (e.g. bright hair highlights) and transparent RGBA backgrounds.
+    """
+    out_scale = max(0.25, min(6.0, float(png_scale)))
+    tw = max(16, int(round(img_w * out_scale)))
+    th = max(16, int(round(img_h * out_scale)))
+    ss = 2 if max(tw, th) * 2 <= 4200 else 1
+    rw, rh = tw * ss, th * ss
+
+    tree = ET.parse(svg_path)
+    root = tree.getroot()
+    vb = root.attrib.get("viewBox", "")
+    vb_nums = _SVG_NUM_RE.findall(vb)
+    if len(vb_nums) == 4:
+        vb_w = max(1e-6, float(vb_nums[2]))
+        vb_h = max(1e-6, float(vb_nums[3]))
+    else:
+        vb_w = float(img_w)
+        vb_h = float(img_h)
+    sx = rw / vb_w
+    sy = rh / vb_h
+    sw_scale = 0.5 * (sx + sy)
+
+    if transparent_bg:
+        canvas = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
+    else:
+        bg_rgb = _parse_svg_color_rgb(bg_color) or (255, 255, 255)
+        canvas = Image.new("RGBA", (rw, rh), (bg_rgb[0], bg_rgb[1], bg_rgb[2], 255))
+
+    def _tag(el: ET.Element) -> str:
+        t = el.tag
+        return t.split("}", 1)[1] if "}" in t else t
+
+    def _walk(node: ET.Element, style: Dict[str, str]) -> None:
+        nonlocal canvas
+        cur = dict(style)
+        for key in ("fill", "fill-opacity", "stroke", "stroke-opacity", "stroke-width"):
+            if key in node.attrib:
+                cur[key] = node.attrib[key]
+
+        path_elems = [ch for ch in node if _tag(ch) == "path"]
+        if path_elems:
+            fill_rgb = _parse_svg_color_rgb(cur.get("fill"))
+            try:
+                fill_op = max(0.0, min(1.0, float(cur.get("fill-opacity", "1"))))
+            except ValueError:
+                fill_op = 1.0
+            stroke_rgb = _parse_svg_color_rgb(cur.get("stroke"))
+            try:
+                stroke_op = max(0.0, min(1.0, float(cur.get("stroke-opacity", "1"))))
+            except ValueError:
+                stroke_op = 1.0
+            try:
+                stroke_w = max(1, int(round(float(cur.get("stroke-width", "1")) * sw_scale)))
+            except ValueError:
+                stroke_w = 1
+
+            if fill_rgb is not None and fill_op > 0.004:
+                mask = Image.new("L", (rw, rh), 0)
+                mdraw = ImageDraw.Draw(mask)
+                for p_el in path_elems:
+                    d_attr = p_el.attrib.get("d", "")
+                    if not d_attr:
+                        continue
+                    subpaths = _parse_svg_path_subpaths(d_attr, sx, sy)
+                    if subpaths:
+                        _draw_evenodd_subpaths(mask, mdraw, subpaths)
+                if fill_op < 0.996:
+                    lut = [int(round(v * fill_op)) for v in range(256)]
+                    mask = mask.point(lut)
+                layer_img = Image.new("RGBA", (rw, rh), (fill_rgb[0], fill_rgb[1], fill_rgb[2], 0))
+                layer_img.putalpha(mask)
+                canvas = Image.alpha_composite(canvas, layer_img)
+
+            if stroke_rgb is not None and stroke_op > 0.004:
+                mask = Image.new("L", (rw, rh), 0)
+                mdraw = ImageDraw.Draw(mask)
+                cap_r = stroke_w * 0.5
+                draw_caps = stroke_w >= 2
+                for p_el in path_elems:
+                    d_attr = p_el.attrib.get("d", "")
+                    if not d_attr:
+                        continue
+                    for sp in _parse_svg_path_subpaths(d_attr, sx, sy):
+                        if len(sp) < 2:
+                            continue
+                        mdraw.line(sp, fill=255, width=stroke_w, joint="curve")
+                        if draw_caps:
+                            for ex, ey in (sp[0], sp[-1]):
+                                mdraw.ellipse((ex - cap_r, ey - cap_r, ex + cap_r, ey + cap_r), fill=255)
+                if stroke_op < 0.996:
+                    lut = [int(round(v * stroke_op)) for v in range(256)]
+                    mask = mask.point(lut)
+                layer_img = Image.new("RGBA", (rw, rh), (stroke_rgb[0], stroke_rgb[1], stroke_rgb[2], 0))
+                layer_img.putalpha(mask)
+                canvas = Image.alpha_composite(canvas, layer_img)
+
+        for ch in node:
+            if _tag(ch) == "g":
+                _walk(ch, cur)
+
+    base_style = {
+        "fill": "none",
+        "fill-opacity": "1",
+        "stroke": "none",
+        "stroke-opacity": "1",
+        "stroke-width": "1",
+    }
+    for child in root:
+        if _tag(child) == "g":
+            _walk(child, base_style)
+
+    if ss > 1:
+        canvas = canvas.resize((tw, th), Image.Resampling.LANCZOS)
+
+    png_path.parent.mkdir(parents=True, exist_ok=True)
+    if transparent_bg:
+        canvas.save(png_path, format="PNG", optimize=True)
+    else:
+        canvas.convert("RGB").save(png_path, format="PNG", optimize=True)
+    return tw, th
+
+
 # ---------------------------------------------------------------------------
 # Color engine: colored pencil & alcohol marker with palette quantization
 # ---------------------------------------------------------------------------
@@ -4101,6 +4317,11 @@ def main() -> None:
             )
         size_kb = os.path.getsize(output_path) / 1024.0
         print(t(f"Done: {total} ribbons, {size_kb:.1f} KB.", f"Готово: {total} лент, {size_kb:.1f} КБ."))
+        if args.save_png:
+            png_path = output_path.with_suffix(".png")
+            pw, ph = render_svg_to_png(output_path, png_path, w, h, args.png_scale, args.transparent_bg, args.bg_color)
+            pkb = os.path.getsize(png_path) / 1024.0
+            print(t(f"PNG saved: '{png_path}' ({pw}x{ph} px, {pkb:.1f} KB).", f"PNG сохранён: '{png_path}' ({pw}x{ph} px, {pkb:.1f} КБ)."))
         _print_cache_summary()
         return
 
@@ -4166,6 +4387,11 @@ def main() -> None:
             )
         size_kb = os.path.getsize(output_path) / 1024.0
         print(t(f"Done: {total} strokes, {size_kb:.1f} KB.", f"Готово: {total} штрихов, {size_kb:.1f} КБ."))
+        if args.save_png:
+            png_path = output_path.with_suffix(".png")
+            pw, ph = render_svg_to_png(output_path, png_path, w, h, args.png_scale, args.transparent_bg, args.bg_color)
+            pkb = os.path.getsize(png_path) / 1024.0
+            print(t(f"PNG saved: '{png_path}' ({pw}x{ph} px, {pkb:.1f} KB).", f"PNG сохранён: '{png_path}' ({pw}x{ph} px, {pkb:.1f} КБ)."))
         _print_cache_summary()
         return
 
@@ -4232,6 +4458,11 @@ def main() -> None:
             )
         size_kb = os.path.getsize(output_path) / 1024.0
         print(t(f"Done: {total} ribbons, {size_kb:.1f} KB.", f"Готово: {total} лент, {size_kb:.1f} КБ."))
+        if args.save_png:
+            png_path = output_path.with_suffix(".png")
+            pw, ph = render_svg_to_png(output_path, png_path, w, h, args.png_scale, args.transparent_bg, args.bg_color)
+            pkb = os.path.getsize(png_path) / 1024.0
+            print(t(f"PNG saved: '{png_path}' ({pw}x{ph} px, {pkb:.1f} KB).", f"PNG сохранён: '{png_path}' ({pw}x{ph} px, {pkb:.1f} КБ)."))
         _print_cache_summary()
         return
 
@@ -4301,6 +4532,11 @@ def main() -> None:
         )
     size_kb = os.path.getsize(output_path) / 1024.0
     print(t(f"Done: {total_paths} lines, {total_points} nodes, {size_kb:.1f} KB.", f"Готово: {total_paths} линий, {total_points} узлов, {size_kb:.1f} КБ."))
+    if args.save_png:
+        png_path = output_path.with_suffix(".png")
+        pw, ph = render_svg_to_png(output_path, png_path, w, h, args.png_scale, args.transparent_bg, args.bg_color)
+        pkb = os.path.getsize(png_path) / 1024.0
+        print(t(f"PNG saved: '{png_path}' ({pw}x{ph} px, {pkb:.1f} KB).", f"PNG сохранён: '{png_path}' ({pw}x{ph} px, {pkb:.1f} КБ)."))
     _print_cache_summary()
 
 

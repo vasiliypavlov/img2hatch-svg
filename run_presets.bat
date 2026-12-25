@@ -38,62 +38,60 @@ echo Test image   : "%INPUT_IMG%"
 echo Output folder: "%OUT_DIR%"
 echo.
 
-set "DEPTH_CACHE=%OUT_DIR%\01_contour_auto_depth.png"
-
-echo [1/14] contour - auto step ^(also saves reusable depth map^)
+echo [1/14] contour - auto step ^(populates cache + saves debug maps^)
 "%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\01_contour_auto.svg" --style contour --step auto --save-maps
 if errorlevel 1 goto :fail
 
 echo [2/14] contour - dense step 5, stronger depth relief
-"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\02_contour_dense.svg" --style contour --step 5 --depth-weight 0.72 --depth-map "%DEPTH_CACHE%"
+"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\02_contour_dense.svg" --style contour --step 5 --depth-weight 0.72
 if errorlevel 1 goto :fail
 
 echo [3/14] spiral - auto step
-"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\03_spiral_auto.svg" --style spiral --step auto --depth-map "%DEPTH_CACHE%"
+"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\03_spiral_auto.svg" --style spiral --step auto
 if errorlevel 1 goto :fail
 
 echo [4/14] spiral - dramatic depth warp
-"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\04_spiral_warp.svg" --style spiral --step 6 --depth-warp 3.5 --gamma 1.15 --depth-map "%DEPTH_CACHE%"
+"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\04_spiral_warp.svg" --style spiral --step 6 --depth-warp 3.5 --gamma 1.15
 if errorlevel 1 goto :fail
 
 echo [5/14] engraving - auto step ^(continuous lines, double crosshatch^)
-"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\05_engraving_auto.svg" --style engraving --step auto --depth-map "%DEPTH_CACHE%"
+"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\05_engraving_auto.svg" --style engraving --step auto
 if errorlevel 1 goto :fail
 
 echo [6/14] engraving - fine hairline skin + classic 50 deg angle
-"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\06_engraving_classic.svg" --style engraving --step 2.2 --cross-angle 50 --hairline-ratio 0.05 --depth-map "%DEPTH_CACHE%"
+"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\06_engraving_classic.svg" --style engraving --step 2.2 --cross-angle 50 --hairline-ratio 0.05
 if errorlevel 1 goto :fail
 
 echo [7/14] engraving - dense triple hatch
-"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\07_engraving_triple.svg" --style engraving --step 2.8 --cross-angle 44 --triple-hatch --depth-map "%DEPTH_CACHE%"
+"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\07_engraving_triple.svg" --style engraving --step 2.8 --cross-angle 44 --triple-hatch
 if errorlevel 1 goto :fail
 
 echo [8/14] engraving - optional sharp-bend breaks ^(--break-angle 45^)
-"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\08_engraving_break45.svg" --style engraving --step 2.4 --break-angle 45 --depth-map "%DEPTH_CACHE%"
+"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\08_engraving_break45.svg" --style engraving --step 2.4 --break-angle 45
 if errorlevel 1 goto :fail
 
 echo [9/14] plotter - auto step ^(ETF dashes + major contours^)
-"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\09_plotter_auto.svg" --style plotter --step auto --depth-map "%DEPTH_CACHE%"
+"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\09_plotter_auto.svg" --style plotter --step auto
 if errorlevel 1 goto :fail
 
 echo [10/14] plotter - dense fine pen
-"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\10_plotter_dense.svg" --style plotter --step 4.5 --pen-width 1.0 --dash-cycle 1.8 --depth-map "%DEPTH_CACHE%"
+"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\10_plotter_dense.svg" --style plotter --step 4.5 --pen-width 1.0 --dash-cycle 1.8
 if errorlevel 1 goto :fail
 
 echo [11/14] plotter - A4 print scale ^(mm^)
-"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\11_plotter_a4_mm.svg" --style plotter --step 5.5 --width-mm 210 --pen-width-mm 0.25 --depth-map "%DEPTH_CACHE%"
+"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\11_plotter_a4_mm.svg" --style plotter --step 5.5 --width-mm 210 --pen-width-mm 0.25
 if errorlevel 1 goto :fail
 
 echo [12/14] color pencil - engraving crosshatch ^(24 colors^)
-"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\12_color_pencil_engraving.svg" --style engraving --step 2.8 --color-mode pencil --palette-size 24 --depth-map "%DEPTH_CACHE%"
+"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\12_color_pencil_engraving.svg" --style engraving --step 2.8 --color-mode pencil --palette-size 24
 if errorlevel 1 goto :fail
 
 echo [13/14] color marker - contour ribbons ^(18 colors^)
-"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\13_color_marker_contour.svg" --style contour --step 5.5 --color-mode marker --palette-size 18 --depth-map "%DEPTH_CACHE%"
+"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\13_color_marker_contour.svg" --style contour --step 5.5 --color-mode marker --palette-size 18
 if errorlevel 1 goto :fail
 
 echo [14/14] color marker - plotter strokes ^(18 colors^)
-"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\14_color_marker_plotter.svg" --style plotter --step 5.0 --color-mode marker --palette-size 18 --depth-map "%DEPTH_CACHE%"
+"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\14_color_marker_plotter.svg" --style plotter --step 5.0 --color-mode marker --palette-size 18
 if errorlevel 1 goto :fail
 
 echo.

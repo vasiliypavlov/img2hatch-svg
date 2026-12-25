@@ -30,10 +30,14 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import ctypes
+import hashlib
+import json
 import locale
 import math
 import os
+import pickle
 import random
+import shutil
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -147,21 +151,22 @@ Color modes (--color-mode):
   1) Auto step + save depth map for fast re-runs:
      python hatch_svg.py photo.jpg out.svg --style contour --step auto --save-maps
 
-  2) Re-use cached depth map (skips neural inference):
-     python hatch_svg.py photo.jpg out_dense.svg --style contour --step 4.8 --depth-map out_depth.png
-     python hatch_svg.py photo.jpg spiral.svg --style spiral --step 5.5 --depth-warp 3.0 --depth-map out_depth.png
+  2) Automatic cache reuses depth, fields, isolines & streamlines by image hash:
+     python hatch_svg.py photo.jpg out_dense.svg --style contour --step 4.8
+     python hatch_svg.py photo.jpg spiral.svg --style spiral --step 5.5 --depth-warp 3.0
+     (override with --depth-map FILE, disable with --no-cache, wipe with --clear-cache)
 
   3) Classical engraving (continuous by default, or opt-in sharp-bend break):
-     python hatch_svg.py photo.jpg eng.svg --style engraving --step auto --depth-map out_depth.png
-     python hatch_svg.py photo.jpg eng_brk.svg --style engraving --step 2.4 --break-angle 45 --depth-map out_depth.png
+     python hatch_svg.py photo.jpg eng.svg --style engraving --step auto
+     python hatch_svg.py photo.jpg eng_brk.svg --style engraving --step 2.4 --break-angle 45
 
   4) Colored pencil & alcohol marker output:
-     python hatch_svg.py photo.jpg pencil.svg --style engraving --step 2.8 --color-mode pencil --palette-size 24 --depth-map out_depth.png
-     python hatch_svg.py photo.jpg marker.svg --style contour --step 5.5 --color-mode marker --palette-size 18 --depth-map out_depth.png
-     python hatch_svg.py photo.jpg marker_pen.svg --style plotter --step 5.0 --color-mode marker --depth-map out_depth.png
+     python hatch_svg.py photo.jpg pencil.svg --style engraving --step 2.8 --color-mode pencil --palette-size 24
+     python hatch_svg.py photo.jpg marker.svg --style contour --step 5.5 --color-mode marker --palette-size 18
+     python hatch_svg.py photo.jpg marker_pen.svg --style plotter --step 5.0 --color-mode marker
 
   5) Plotter / fineliner A4 export (mm):
-     python hatch_svg.py photo.jpg pen.svg --style plotter --step 5.0 --width-mm 210 --pen-width-mm 0.25 --depth-map out_depth.png
+     python hatch_svg.py photo.jpg pen.svg --style plotter --step 5.0 --width-mm 210 --pen-width-mm 0.25
 
   6) Switch to lighter Intel DPT model / force help language:
      python hatch_svg.py photo.jpg out.svg --model Intel/dpt-swinv2-tiny-256 --device auto
@@ -176,21 +181,22 @@ Tip on --step (alias --spacing, in pixels at ~1024 px side):
   1) Автоматический шаг + сохранение карты глубины для быстрых повторов:
      python hatch_svg.py photo.jpg out.svg --style contour --step auto --save-maps
 
-  2) Повторный запуск с готовой картой глубины (без запуска нейросети):
-     python hatch_svg.py photo.jpg out_dense.svg --style contour --step 4.8 --depth-map out_depth.png
-     python hatch_svg.py photo.jpg spiral.svg --style spiral --step 5.5 --depth-warp 3.0 --depth-map out_depth.png
+  2) Автокэш переиспользует глубину, поля, изолинии и линии по хэшу фото:
+     python hatch_svg.py photo.jpg out_dense.svg --style contour --step 4.8
+     python hatch_svg.py photo.jpg spiral.svg --style spiral --step 5.5 --depth-warp 3.0
+     (ручная карта: --depth-map FILE, без кэша: --no-cache, очистка: --clear-cache)
 
   3) Классическая гравюра (цельные линии по умолчанию или опциональный разрыв изгиба):
-     python hatch_svg.py photo.jpg eng.svg --style engraving --step auto --depth-map out_depth.png
-     python hatch_svg.py photo.jpg eng_brk.svg --style engraving --step 2.4 --break-angle 45 --depth-map out_depth.png
+     python hatch_svg.py photo.jpg eng.svg --style engraving --step auto
+     python hatch_svg.py photo.jpg eng_brk.svg --style engraving --step 2.4 --break-angle 45
 
   4) Цветной карандаш и маркер:
-     python hatch_svg.py photo.jpg pencil.svg --style engraving --step 2.8 --color-mode pencil --palette-size 24 --depth-map out_depth.png
-     python hatch_svg.py photo.jpg marker.svg --style contour --step 5.5 --color-mode marker --palette-size 18 --depth-map out_depth.png
-     python hatch_svg.py photo.jpg marker_pen.svg --style plotter --step 5.0 --color-mode marker --depth-map out_depth.png
+     python hatch_svg.py photo.jpg pencil.svg --style engraving --step 2.8 --color-mode pencil --palette-size 24
+     python hatch_svg.py photo.jpg marker.svg --style contour --step 5.5 --color-mode marker --palette-size 18
+     python hatch_svg.py photo.jpg marker_pen.svg --style plotter --step 5.0 --color-mode marker
 
   5) Плоттер / перо с экспортом под A4 (в миллиметрах):
-     python hatch_svg.py photo.jpg pen.svg --style plotter --step 5.0 --width-mm 210 --pen-width-mm 0.25 --depth-map out_depth.png
+     python hatch_svg.py photo.jpg pen.svg --style plotter --step 5.0 --width-mm 210 --pen-width-mm 0.25
 
   6) Смена модели на Intel DPT / ручной выбор языка справки:
      python hatch_svg.py photo.jpg out.svg --model Intel/dpt-swinv2-tiny-256 --device auto
@@ -343,6 +349,24 @@ Tip on --step (alias --spacing, in pixels at ~1024 px side):
         "--transparent-bg",
         action="store_true",
         help=t("Do not emit a background <rect> element.", "Не добавлять фоновый прямоугольник <rect> в SVG."),
+    )
+
+    g_cache = parser.add_argument_group(t("Disk cache (automatic by image SHA-256)", "Дисковый кэш (авто по SHA-256 изображения)"))
+    g_cache.add_argument(
+        "--cache-dir",
+        type=str,
+        default=None,
+        help=t("Cache folder path (default: <output_dir>/.hatch_cache).", "Папка кэша (по умолчанию: <папка_вывода>/.hatch_cache)."),
+    )
+    g_cache.add_argument(
+        "--no-cache",
+        action="store_true",
+        help=t("Disable reading and writing cached depth, fields and geometry.", "Отключить чтение и запись кэша глубины, полей и геометрии."),
+    )
+    g_cache.add_argument(
+        "--clear-cache",
+        action="store_true",
+        help=t("Clear cache entries for this image before running.", "Очистить кэш для этого изображения перед запуском."),
     )
 
     g_tone = parser.add_argument_group(t("Tone, contrast & curve geometry (shared)", "Тон, контраст и геометрия кривых (общие)"))
@@ -719,6 +743,144 @@ def load_depth_map(path: str, size: Tuple[int, int]) -> np.ndarray:
     if depth_img.size != size:
         depth_img = depth_img.resize(size, Image.Resampling.BICUBIC)
     return np.asarray(depth_img, dtype=np.float32) / 255.0
+
+
+# ---------------------------------------------------------------------------
+# Content-hashed disk cache (keyed by image SHA-256 + stage parameters)
+# ---------------------------------------------------------------------------
+
+CACHE_SCHEMA_VER = 1
+
+
+def hash_file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def hash_array_sha256(arr: np.ndarray) -> str:
+    contig = np.ascontiguousarray(arr)
+    h = hashlib.sha256()
+    h.update(str(contig.shape).encode("ascii"))
+    h.update(str(contig.dtype).encode("ascii"))
+    h.update(contig.tobytes())
+    return h.hexdigest()[:16]
+
+
+def _cache_key(prefix: str, params: dict) -> str:
+    payload = json.dumps(
+        {"v": CACHE_SCHEMA_VER, **params},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+    return f"{prefix}_{digest}"
+
+
+class DiskCache:
+    """Persistent disk cache for depth maps, fields, palettes, isolines and streamlines."""
+
+    def __init__(self, root_dir: Path, img_hash: str, enabled: bool = True, lang: str = "en") -> None:
+        self.root_dir = root_dir
+        self.img_hash = img_hash
+        self.dir = root_dir / img_hash[:16]
+        self.enabled = enabled
+        self.lang = lang
+        self.hits = 0
+        self.writes = 0
+        if self.enabled:
+            try:
+                self.dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                self.enabled = False
+
+    def clear_image(self) -> None:
+        if self.dir.exists():
+            shutil.rmtree(self.dir, ignore_errors=True)
+        if self.enabled:
+            try:
+                self.dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                self.enabled = False
+
+    def _path(self, key: str, ext: str) -> Path:
+        return self.dir / f"{key}{ext}"
+
+    def _atomic_write(self, target: Path, writer) -> None:
+        if not self.enabled:
+            return
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            writer(tmp)
+            os.replace(tmp, target)
+            self.writes += 1
+        except Exception:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+
+    def load_npz(self, key: str) -> Optional[Dict[str, np.ndarray]]:
+        if not self.enabled:
+            return None
+        path = self._path(key, ".npz")
+        if not path.is_file():
+            return None
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                out = {k: data[k].copy() for k in data.files}
+            self.hits += 1
+            return out
+        except Exception:
+            return None
+
+    def save_npz(self, key: str, arrays: Dict[str, np.ndarray]) -> None:
+        if not self.enabled:
+            return
+        path = self._path(key, ".npz")
+
+        def _write(tmp: Path) -> None:
+            with tmp.open("wb") as f:
+                np.savez(f, **arrays)
+
+        self._atomic_write(path, _write)
+
+    def load_pkl(self, key: str):
+        if not self.enabled:
+            return None
+        path = self._path(key, ".pkl")
+        if not path.is_file():
+            return None
+        try:
+            with path.open("rb") as f:
+                obj = pickle.load(f)
+            self.hits += 1
+            return obj
+        except Exception:
+            return None
+
+    def save_pkl(self, key: str, obj) -> None:
+        if not self.enabled:
+            return
+        path = self._path(key, ".pkl")
+
+        def _write(tmp: Path) -> None:
+            with tmp.open("wb") as f:
+                pickle.dump(obj, f, protocol=pickle.HIGHEST_PROTOCOL)
+
+        self._atomic_write(path, _write)
+
+    def log_hit(self, en_name: str, ru_name: str) -> None:
+        print(_tr(self.lang, f"      [cache] reused {en_name}", f"      [кэш] загружено: {ru_name}"))
+
 
 
 def scharr_gradients(arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -1672,84 +1834,131 @@ def build_contour_ribbons(
     simplify_tol: float,
     scale: float,
     geoms_out: Optional[List[RibbonGeom]] = None,
+    cache: Optional[DiskCache] = None,
+    depth_sig: str = "",
 ) -> List[str]:
     h, w = depth.shape
-    d_smooth = gaussian_filter(depth, sigma=max(0.5, depth_sigma))
     cx, cy = center
-
     grid_step = max(1, min(3, int(round(step_px * 0.28))))
     sample_step = max(0.8, min(1.8, step_px * 0.18))
-
-    ys = np.arange(0, h, grid_step, dtype=np.float32)
-    xs = np.arange(0, w, grid_step, dtype=np.float32)
-    if ys[-1] != h - 1:
-        ys = np.append(ys, float(h - 1))
-    if xs[-1] != w - 1:
-        xs = np.append(xs, float(w - 1))
-
-    relief_amp = depth_weight * (max(w, h) * 0.22)
-    field = _build_monotonic_relief_field(
-        d_smooth=d_smooth,
-        xs=xs,
-        ys=ys,
-        grid_step=grid_step,
-        cx=cx,
-        cy=cy,
-        relief_amp=relief_amp,
-        depth_weight=depth_weight,
-    )
-
-    # Локальная плотность изолиний |∇field|: пропорционально масштабирует ленты и на сжатых, и на растянутых участках
-    grad_y, grad_x = np.gradient(field, ys, xs)
-    grad_mag = np.hypot(grad_x, grad_y).astype(np.float32)
-    grad_mag = gaussian_filter(grad_mag, sigma=0.9)
-    g_rows, g_cols = grad_mag.shape
-    grad_data = grad_mag.tolist()
     inv_gs = 1.0 / float(grid_step)
 
     min_r = max(0.04, min(0.60, min_width_ratio))
     max_r = max(min_r + 0.08, min(0.85, max_width_ratio))
 
-    s_min, s_max = float(np.min(field)), float(np.max(field))
-    levels = np.arange(s_min + step_px * 0.5, s_max, step_px)
+    field_key = _cache_key(
+        "contour_field",
+        {
+            "depth": depth_sig,
+            "w": w,
+            "h": h,
+            "grid_step": grid_step,
+            "depth_sigma": round(float(depth_sigma), 4),
+            "depth_weight": round(float(depth_weight), 4),
+            "cx": round(float(cx), 2),
+            "cy": round(float(cy), 2),
+        },
+    )
+    iso_key = _cache_key(
+        "contour_iso",
+        {
+            "field": field_key,
+            "step_px": round(float(step_px), 4),
+            "sample_step": round(float(sample_step), 4),
+            "min_length": round(float(min_length), 4),
+        },
+    )
+
+    cached_iso = cache.load_pkl(iso_key) if cache is not None else None
+    isolines: List[Tuple[Polyline, List[float], bool]]
+    if cached_iso is not None:
+        isolines = cached_iso
+        if cache is not None:
+            cache.log_hit("contour isolines", "изолинии contour")
+    else:
+        cached_field = cache.load_npz(field_key) if cache is not None else None
+        if cached_field is not None and "field" in cached_field and "grad_mag" in cached_field:
+            field = cached_field["field"]
+            grad_mag = cached_field["grad_mag"]
+            if cache is not None:
+                cache.log_hit("contour relief field", "рельефное поле contour")
+        else:
+            d_smooth = gaussian_filter(depth, sigma=max(0.5, depth_sigma))
+            ys = np.arange(0, h, grid_step, dtype=np.float32)
+            xs = np.arange(0, w, grid_step, dtype=np.float32)
+            if ys[-1] != h - 1:
+                ys = np.append(ys, float(h - 1))
+            if xs[-1] != w - 1:
+                xs = np.append(xs, float(w - 1))
+
+            relief_amp = depth_weight * (max(w, h) * 0.22)
+            field = _build_monotonic_relief_field(
+                d_smooth=d_smooth,
+                xs=xs,
+                ys=ys,
+                grid_step=grid_step,
+                cx=cx,
+                cy=cy,
+                relief_amp=relief_amp,
+                depth_weight=depth_weight,
+            )
+
+            # Local isoline density |∇field| scales ribbon width across both compressed and stretched slopes
+            grad_y, grad_x = np.gradient(field, ys, xs)
+            grad_mag = np.hypot(grad_x, grad_y).astype(np.float32)
+            grad_mag = gaussian_filter(grad_mag, sigma=0.9)
+            if cache is not None:
+                cache.save_npz(field_key, {"field": field, "grad_mag": grad_mag})
+
+        g_rows, g_cols = grad_mag.shape
+        grad_data = grad_mag.tolist()
+        s_min, s_max = float(np.min(field)), float(np.max(field))
+        levels = np.arange(s_min + step_px * 0.5, s_max, step_px)
+        isolines = []
+        for lvl in levels:
+            for pts, is_closed in marching_squares_level(field, float(lvl), float(grid_step)):
+                total_len = sum(
+                    math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1])
+                    for i in range(1, len(pts))
+                )
+                if is_closed and len(pts) >= 3:
+                    total_len += math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1])
+                if total_len < min_length:
+                    continue
+
+                smoothed = smooth_polyline(pts, is_closed, passes=1)
+                resampled = resample_polyline(smoothed, is_closed, step=sample_step)
+                clean: Polyline = [resampled[0]]
+                for pt in resampled[1:]:
+                    if math.hypot(pt[0] - clean[-1][0], pt[1] - clean[-1][1]) > 1e-3:
+                        clean.append(pt)
+                if is_closed and len(clean) > 2:
+                    if math.hypot(clean[-1][0] - clean[0][0], clean[-1][1] - clean[0][1]) < 1e-3:
+                        clean.pop()
+                local_steps = [
+                    min(
+                        step_px * 2.3,
+                        step_px / max(0.38, sample_bilinear_list(grad_data, g_cols, g_rows, x * inv_gs, y * inv_gs)),
+                    )
+                    for x, y in clean
+                ]
+                isolines.append((clean, local_steps, is_closed))
+        if cache is not None:
+            cache.save_pkl(iso_key, isolines)
+
     dark_data = darkness.tolist()
     paths: List[str] = []
-
-    for lvl in levels:
-        for pts, is_closed in marching_squares_level(field, float(lvl), float(grid_step)):
-            total_len = sum(
-                math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1])
-                for i in range(1, len(pts))
-            )
-            if is_closed and len(pts) >= 3:
-                total_len += math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1])
-            if total_len < min_length:
-                continue
-
-            smoothed = smooth_polyline(pts, is_closed, passes=1)
-            resampled = resample_polyline(smoothed, is_closed, step=sample_step)
-            clean: Polyline = [resampled[0]]
-            for pt in resampled[1:]:
-                if math.hypot(pt[0] - clean[-1][0], pt[1] - clean[-1][1]) > 1e-3:
-                    clean.append(pt)
-            if is_closed and len(clean) > 2:
-                if math.hypot(clean[-1][0] - clean[0][0], clean[-1][1] - clean[0][1]) < 1e-3:
-                    clean.pop()
-
-            widths: List[float] = []
-            for x, y in clean:
-                tone = sample_bilinear_list(dark_data, w, h, x, y)
-                g_mag = sample_bilinear_list(grad_data, g_cols, g_rows, x * inv_gs, y * inv_gs)
-                # Верхняя граница расширена до 2.3x, чтобы на пологих склонах плеча/щеки не возникали бледные зоны
-                local_step = min(step_px * 2.3, step_px / max(0.38, g_mag))
-                widths.append(_compute_local_ribbon_width(tone, local_step, min_r, max_r))
-
-            if geoms_out is not None:
-                geoms_out.append((clean, widths, is_closed))
-            else:
-                d_attr = widths_to_ribbon_d(clean, widths, is_closed, scale, simplify_tol)
-                if d_attr:
-                    paths.append(d_attr)
+    for clean, local_steps, is_closed in isolines:
+        widths = [
+            _compute_local_ribbon_width(sample_bilinear_list(dark_data, w, h, x, y), ls, min_r, max_r)
+            for (x, y), ls in zip(clean, local_steps)
+        ]
+        if geoms_out is not None:
+            geoms_out.append((clean, widths, is_closed))
+        else:
+            d_attr = widths_to_ribbon_d(clean, widths, is_closed, scale, simplify_tol)
+            if d_attr:
+                paths.append(d_attr)
     return paths
 
 
@@ -1771,113 +1980,146 @@ def build_spiral_ribbons(
     simplify_tol: float,
     scale: float,
     geoms_out: Optional[List[RibbonGeom]] = None,
+    cache: Optional[DiskCache] = None,
+    depth_sig: str = "",
 ) -> List[str]:
     h, w = depth.shape
     cx, cy = center
-    d_smooth = gaussian_filter(depth, sigma=max(0.5, depth_sigma))
-    d_center = sample_bilinear(d_smooth, cx, cy)
-    d_data = d_smooth.tolist()
-    dark_data = darkness.tolist()
-
     min_r = max(0.04, min(0.60, min_width_ratio))
     max_r = max(min_r + 0.08, min(0.85, max_width_ratio))
     sample_step = max(0.8, min(1.8, step_px * 0.18))
-    corners = [(0.0, 0.0), (w - 1.0, 0.0), (0.0, h - 1.0), (w - 1.0, h - 1.0)]
-    max_corner = max(math.hypot(px - cx, py - cy) for px, py in corners)
-    warp_px = max(0.0, depth_warp) * step_px
-    warp_sign = 1.0 if invert_warp else -1.0
-    max_radius = max_corner + warp_px + step_px * 2.0
 
-    angle_bins = 360
-    prev_turn_r = [-1e9] * angle_bins
-    pending: deque[Tuple[float, int, float]] = deque()
-    # Двусторонний коридор зазора между соседними витками: ни слипания, ни растянутых белых полос
-    min_gap = max(step_px * 0.52, step_px * max_r * 0.62)
-    max_gap = step_px * 1.72
+    spiral_key = _cache_key(
+        "spiral_base",
+        {
+            "depth": depth_sig,
+            "w": w,
+            "h": h,
+            "cx": round(float(cx), 2),
+            "cy": round(float(cy), 2),
+            "step_px": round(float(step_px), 4),
+            "depth_sigma": round(float(depth_sigma), 4),
+            "depth_warp": round(float(depth_warp), 4),
+            "invert_warp": bool(invert_warp),
+            "max_r": round(float(max_r), 4),
+            "sample_step": round(float(sample_step), 4),
+            "min_length": round(float(min_length), 4),
+        },
+    )
 
-    margin = step_px * 1.5
-    two_pi = 2.0 * math.pi
-    commit_lag = 0.85 * two_pi
-    r_base = max(0.8, step_px * 0.35)
-    b_step = step_px / two_pi
-    phi = r_base / b_step
-    last_bin: Optional[int] = None
-    last_r = r_base
+    cached_spiral = cache.load_pkl(spiral_key) if cache is not None else None
+    clean_segments: List[Tuple[Polyline, List[float]]]
+    if cached_spiral is not None:
+        clean_segments = cached_spiral
+        if cache is not None:
+            cache.log_hit("spiral geometry", "геометрия spiral")
+    else:
+        d_smooth = gaussian_filter(depth, sigma=max(0.5, depth_sigma))
+        d_center = sample_bilinear(d_smooth, cx, cy)
+        d_data = d_smooth.tolist()
 
-    segments: List[Tuple[Polyline, List[float]]] = []
-    current: Polyline = []
-    current_gaps: List[float] = []
+        corners = [(0.0, 0.0), (w - 1.0, 0.0), (0.0, h - 1.0), (w - 1.0, h - 1.0)]
+        max_corner = max(math.hypot(px - cx, py - cy) for px, py in corners)
+        warp_px = max(0.0, depth_warp) * step_px
+        warp_sign = 1.0 if invert_warp else -1.0
+        max_radius = max_corner + warp_px + step_px * 2.0
 
-    while True:
-        rb = b_step * phi
-        if rb > max_radius:
-            break
+        angle_bins = 360
+        prev_turn_r = [-1e9] * angle_bins
+        pending: deque[Tuple[float, int, float]] = deque()
+        min_gap = max(step_px * 0.52, step_px * max_r * 0.62)
+        max_gap = step_px * 1.72
 
-        while pending and (phi - pending[0][0]) >= commit_lag:
-            _, pbi, pr = pending.popleft()
-            if pr > prev_turn_r[pbi]:
-                prev_turn_r[pbi] = pr
+        margin = step_px * 1.5
+        two_pi = 2.0 * math.pi
+        commit_lag = 0.85 * two_pi
+        r_base = max(0.8, step_px * 0.35)
+        b_step = step_px / two_pi
+        phi = r_base / b_step
+        last_bin: Optional[int] = None
+        last_r = r_base
 
-        cos_p, sin_p = math.cos(phi), math.sin(phi)
-        d_val = sample_bilinear_list(d_data, w, h, cx + rb * cos_p, cy + rb * sin_p)
-        r_warped = rb + warp_sign * warp_px * (d_val - d_center)
+        segments: List[Tuple[Polyline, List[float]]] = []
+        current: Polyline = []
+        current_gaps: List[float] = []
 
-        bin_idx = int((phi % two_pi) / two_pi * angle_bins) % angle_bins
-        prev_r = prev_turn_r[bin_idx]
-        if prev_r > -1e8:
-            if r_warped < prev_r + min_gap:
-                r_warped = prev_r + min_gap
-            elif r_warped > prev_r + max_gap:
-                r_warped = prev_r + max_gap
-            turn_gap = max(min_gap, min(max_gap, r_warped - prev_r))
-        else:
-            turn_gap = step_px
+        while True:
+            rb = b_step * phi
+            if rb > max_radius:
+                break
 
-        if last_bin is None:
-            pending.append((phi, bin_idx, r_warped))
-        else:
-            span = (bin_idx - last_bin) % angle_bins
-            if span == 0 or span >= angle_bins // 2:
+            while pending and (phi - pending[0][0]) >= commit_lag:
+                _, pbi, pr = pending.popleft()
+                if pr > prev_turn_r[pbi]:
+                    prev_turn_r[pbi] = pr
+
+            cos_p, sin_p = math.cos(phi), math.sin(phi)
+            d_val = sample_bilinear_list(d_data, w, h, cx + rb * cos_p, cy + rb * sin_p)
+            r_warped = rb + warp_sign * warp_px * (d_val - d_center)
+
+            bin_idx = int((phi % two_pi) / two_pi * angle_bins) % angle_bins
+            prev_r = prev_turn_r[bin_idx]
+            if prev_r > -1e8:
+                if r_warped < prev_r + min_gap:
+                    r_warped = prev_r + min_gap
+                elif r_warped > prev_r + max_gap:
+                    r_warped = prev_r + max_gap
+                turn_gap = max(min_gap, min(max_gap, r_warped - prev_r))
+            else:
+                turn_gap = step_px
+
+            if last_bin is None:
                 pending.append((phi, bin_idx, r_warped))
             else:
-                for step_b in range(1, span + 1):
-                    t_b = step_b / float(span)
-                    bi = (last_bin + step_b) % angle_bins
-                    pending.append((phi, bi, last_r + t_b * (r_warped - last_r)))
+                span = (bin_idx - last_bin) % angle_bins
+                if span == 0 or span >= angle_bins // 2:
+                    pending.append((phi, bin_idx, r_warped))
+                else:
+                    for step_b in range(1, span + 1):
+                        t_b = step_b / float(span)
+                        bi = (last_bin + step_b) % angle_bins
+                        pending.append((phi, bi, last_r + t_b * (r_warped - last_r)))
 
-        last_bin = bin_idx
-        last_r = r_warped
+            last_bin = bin_idx
+            last_r = r_warped
 
-        x = cx + r_warped * cos_p
-        y = cy + r_warped * sin_p
-        if -margin <= x <= (w - 1.0 + margin) and -margin <= y <= (h - 1.0 + margin):
-            current.append((x, y))
-            current_gaps.append(turn_gap)
-        elif len(current) >= 2:
+            x = cx + r_warped * cos_p
+            y = cy + r_warped * sin_p
+            if -margin <= x <= (w - 1.0 + margin) and -margin <= y <= (h - 1.0 + margin):
+                current.append((x, y))
+                current_gaps.append(turn_gap)
+            elif len(current) >= 2:
+                segments.append((current, current_gaps))
+                current = []
+                current_gaps = []
+
+            phi += max(0.0008, min(0.18, sample_step / max(r_warped, step_px * 0.5)))
+
+        if len(current) >= 2:
             segments.append((current, current_gaps))
-            current = []
-            current_gaps = []
 
-        phi += max(0.0008, min(0.18, sample_step / max(r_warped, step_px * 0.5)))
+        clean_segments = []
+        for seg, gaps in segments:
+            total_len = sum(
+                math.hypot(seg[i][0] - seg[i - 1][0], seg[i][1] - seg[i - 1][1])
+                for i in range(1, len(seg))
+            )
+            if total_len < min_length:
+                continue
+            smoothed = smooth_polyline(seg, closed=False, passes=1)
+            clean: Polyline = []
+            clean_gaps: List[float] = []
+            for idx, pt in enumerate(smoothed):
+                if not clean or math.hypot(pt[0] - clean[-1][0], pt[1] - clean[-1][1]) > 1e-3:
+                    clean.append(pt)
+                    clean_gaps.append(gaps[idx])
+            clean_segments.append((clean, clean_gaps))
+        if cache is not None:
+            cache.save_pkl(spiral_key, clean_segments)
 
-    if len(current) >= 2:
-        segments.append((current, current_gaps))
-
+    dark_data = darkness.tolist()
     paths: List[str] = []
-    for seg, gaps in segments:
-        total_len = sum(
-            math.hypot(seg[i][0] - seg[i - 1][0], seg[i][1] - seg[i - 1][1])
-            for i in range(1, len(seg))
-        )
-        if total_len < min_length:
-            continue
-        smoothed = smooth_polyline(seg, closed=False, passes=1)
-        clean: Polyline = []
-        clean_gaps: List[float] = []
-        for idx, pt in enumerate(smoothed):
-            if not clean or math.hypot(pt[0] - clean[-1][0], pt[1] - clean[-1][1]) > 1e-3:
-                clean.append(pt)
-                clean_gaps.append(gaps[idx])
+    for clean, clean_gaps in clean_segments:
         widths = [
             _compute_local_ribbon_width(
                 sample_bilinear_list(dark_data, w, h, x, y),
@@ -2031,29 +2273,54 @@ def build_engraving_ribbons(
     rng: random.Random,
     break_angle_deg: float = 0.0,
     geoms_by_layer: Optional[List[Tuple[str, List[RibbonGeom]]]] = None,
+    cache: Optional[DiskCache] = None,
+    depth_sig: str = "",
+    darkness_sig: str = "",
+    seed_val: int = 42,
 ) -> List[Tuple[str, List[str]]]:
     h, w = lum.shape
     eff_flow = max(8.0, flow_sigma)
     eff_depth = max(8.0, depth_sigma)
-    theta_etf, _, _, _, _ = compute_structure_tensor_flow(lum, flow_sigma=eff_flow)
-    theta_depth, _, _, _, _ = compute_depth_contour_field(
-        depth, depth_sigma=eff_depth, smooth_sigma=max(12.0, eff_flow * 1.15)
-    )
-    macro_smooth = max(10.0, min(42.0, eff_flow * 0.9))
-    theta_1, field_strength = blend_orientation_fields_with_strength(
-        theta_depth,
-        theta_etf,
-        np.full_like(lum, float(np.clip(flow_mix, 0.0, 1.0))),
-        smooth_sigma=macro_smooth,
-    )
-    low_coh = np.clip((0.42 - field_strength) / 0.42, 0.0, 1.0)
-    if float(np.max(low_coh)) > 1e-3:
-        theta_1 = blend_orientation_fields(
-            theta_1, theta_depth, 1.0 - 0.85 * low_coh, smooth_sigma=4.0
-        )
-
     cross_rad = math.radians(max(15.0, min(75.0, cross_angle_deg)))
-    theta_2 = (theta_1 + cross_rad).astype(np.float32)
+
+    field_key = _cache_key(
+        "engraving_field",
+        {
+            "depth": depth_sig,
+            "w": w,
+            "h": h,
+            "eff_depth": round(float(eff_depth), 4),
+            "eff_flow": round(float(eff_flow), 4),
+            "flow_mix": round(float(flow_mix), 4),
+            "cross_angle_deg": round(float(cross_angle_deg), 4),
+        },
+    )
+    cached_field = cache.load_npz(field_key) if cache is not None else None
+    if cached_field is not None and "theta_1" in cached_field:
+        theta_1 = cached_field["theta_1"]
+        theta_2 = (theta_1 + cross_rad).astype(np.float32)
+        if cache is not None:
+            cache.log_hit("engraving flow field", "поле направлений engraving")
+    else:
+        theta_etf, _, _, _, _ = compute_structure_tensor_flow(lum, flow_sigma=eff_flow)
+        theta_depth, _, _, _, _ = compute_depth_contour_field(
+            depth, depth_sigma=eff_depth, smooth_sigma=max(12.0, eff_flow * 1.15)
+        )
+        macro_smooth = max(10.0, min(42.0, eff_flow * 0.9))
+        theta_1, field_strength = blend_orientation_fields_with_strength(
+            theta_depth,
+            theta_etf,
+            np.full_like(lum, float(np.clip(flow_mix, 0.0, 1.0))),
+            smooth_sigma=macro_smooth,
+        )
+        low_coh = np.clip((0.42 - field_strength) / 0.42, 0.0, 1.0)
+        if float(np.max(low_coh)) > 1e-3:
+            theta_1 = blend_orientation_fields(
+                theta_1, theta_depth, 1.0 - 0.85 * low_coh, smooth_sigma=4.0
+            )
+        theta_2 = (theta_1 + cross_rad).astype(np.float32)
+        if cache is not None:
+            cache.save_npz(field_key, {"theta_1": theta_1.astype(np.float32)})
 
     step_size = max(0.75, min(2.4, step_px * 0.32))
     sample_step = max(0.65, min(1.8, step_px * 0.25))
@@ -2075,38 +2342,62 @@ def build_engraving_ribbons(
     layers_out: List[Tuple[str, List[str]]] = []
     for layer_id, field, thr, sp_mult, layer_hairline, mask_src in specs:
         layer_spacing = step_px * sp_mult
-        grid = SpatialHash(w, h, max(2.0, layer_spacing))
         trace_mask_thr = max(0.0, thr - 0.06) if mask_src is not None else 0.0
-        raw_lines = trace_uniform_streamlines(
-            theta=field,
-            spacing=layer_spacing,
-            grid=grid,
-            seed_points=None,
-            mask_data=mask_src,
-            mask_threshold=trace_mask_thr,
-            seed_ratio=0.82,
-            test_ratio=0.56,
-            step_size=step_size,
-            min_length=max(min_length, step_px * 1.4),
-            max_steps=max_steps,
-            rng=rng,
+        lines_key = _cache_key(
+            "engraving_lines",
+            {
+                "field": field_key,
+                "layer": layer_id,
+                "spacing": round(float(layer_spacing), 4),
+                "step_size": round(float(step_size), 4),
+                "min_length": round(float(max(min_length, step_px * 1.4)), 4),
+                "max_steps": int(max_steps),
+                "mask_thr": round(float(trace_mask_thr), 4) if mask_src is not None else None,
+                "darkness": darkness_sig if mask_src is not None else None,
+                "seed": int(seed_val),
+            },
         )
-        if mask_src is None:
-            gap_lines = trace_uniform_streamlines(
+        raw_lines = cache.load_pkl(lines_key) if cache is not None else None
+        if raw_lines is not None:
+            if cache is not None:
+                cache.log_hit(f"{layer_id} streamlines", f"линии {layer_id}")
+        else:
+            layer_offset = {"layer-1-primary": 11, "layer-2-secondary": 29, "layer-3-tertiary": 47}.get(layer_id, 71)
+            layer_rng = random.Random(seed_val + layer_offset)
+            grid = SpatialHash(w, h, max(2.0, layer_spacing))
+            raw_lines = trace_uniform_streamlines(
                 theta=field,
                 spacing=layer_spacing,
                 grid=grid,
                 seed_points=None,
-                mask_data=None,
-                mask_threshold=0.0,
-                seed_ratio=0.78,
-                test_ratio=0.52,
+                mask_data=mask_src,
+                mask_threshold=trace_mask_thr,
+                seed_ratio=0.82,
+                test_ratio=0.56,
                 step_size=step_size,
-                min_length=max(2.2, step_px * 0.9),
+                min_length=max(min_length, step_px * 1.4),
                 max_steps=max_steps,
-                rng=rng,
+                rng=layer_rng,
             )
-            raw_lines.extend(gap_lines)
+            if mask_src is None:
+                gap_lines = trace_uniform_streamlines(
+                    theta=field,
+                    spacing=layer_spacing,
+                    grid=grid,
+                    seed_points=None,
+                    mask_data=None,
+                    mask_threshold=0.0,
+                    seed_ratio=0.78,
+                    test_ratio=0.52,
+                    step_size=step_size,
+                    min_length=max(2.2, step_px * 0.9),
+                    max_steps=max_steps,
+                    rng=layer_rng,
+                )
+                raw_lines.extend(gap_lines)
+            if cache is not None:
+                cache.save_pkl(lines_key, raw_lines)
+
         ribbons: List[str] = []
         layer_geoms: Optional[List[RibbonGeom]] = [] if geoms_by_layer is not None else None
         for ln in raw_lines:
@@ -2290,29 +2581,70 @@ def build_plotter_layers(
     max_steps: int,
     simplify_tol: float,
     rng: random.Random,
+    cache: Optional[DiskCache] = None,
+    depth_sig: str = "",
+    darkness_sig: str = "",
+    seed_val: int = 42,
 ) -> Tuple[List[Tuple[str, List[Polyline]]], np.ndarray, np.ndarray, np.ndarray]:
     h, w = lum.shape
-    # Более плавный ETF для штриховки убирает концентрическую закрутку вокруг бликов зрачка
-    theta_shade_etf, coherence, energy, _, _ = compute_structure_tensor_flow(
-        lum, flow_sigma=max(2.6, flow_sigma * 1.35), grad_sigma=1.15
+    field_key = _cache_key(
+        "plotter_field",
+        {
+            "depth": depth_sig,
+            "w": w,
+            "h": h,
+            "depth_sigma": round(float(depth_sigma), 4),
+            "flow_sigma": round(float(flow_sigma), 4),
+        },
     )
-    # Отдельный сглаженный градиент для контуров отсекает двойную «обводку» бровей и колючие петли ресниц
-    theta_contour_etf, _, _, cgx, cgy = compute_structure_tensor_flow(
-        lum, flow_sigma=max(2.0, flow_sigma), grad_sigma=1.6
-    )
-    theta_depth, nx, ny, nz, _ = compute_depth_contour_field(
-        depth, depth_sigma=max(1.2, depth_sigma), smooth_sigma=4.8
-    )
+    cached_field = cache.load_npz(field_key) if cache is not None else None
+    if cached_field is not None and "theta_flow" in cached_field:
+        theta_flow = cached_field["theta_flow"]
+        theta_contour_etf = cached_field["theta_contour_etf"]
+        cgx = cached_field["cgx"]
+        cgy = cached_field["cgy"]
+        edge_mag = cached_field["edge_mag"]
+        detail_norm = cached_field["detail_norm"]
+        nx = cached_field["nx"]
+        ny = cached_field["ny"]
+        nz = cached_field["nz"]
+        if cache is not None:
+            cache.log_hit("plotter ETF + depth field", "поле направлений plotter")
+    else:
+        theta_shade_etf, coherence, energy, _, _ = compute_structure_tensor_flow(
+            lum, flow_sigma=max(2.6, flow_sigma * 1.35), grad_sigma=1.15
+        )
+        theta_contour_etf, _, _, cgx, cgy = compute_structure_tensor_flow(
+            lum, flow_sigma=max(2.0, flow_sigma), grad_sigma=1.6
+        )
+        theta_depth, nx, ny, nz, _ = compute_depth_contour_field(
+            depth, depth_sigma=max(1.2, depth_sigma), smooth_sigma=4.8
+        )
 
-    # В местах с низкой связностью (круглая радужка, блики) сильнее опираемся на форму глубины
-    w_img = np.clip(energy * 1.15, 0.0, 1.0) * (0.20 + 0.80 * coherence) * coherence
-    theta_flow = blend_orientation_fields(theta_shade_etf, theta_depth, w_img, smooth_sigma=2.2)
+        w_img = np.clip(energy * 1.15, 0.0, 1.0) * (0.20 + 0.80 * coherence) * coherence
+        theta_flow = blend_orientation_fields(theta_shade_etf, theta_depth, w_img, smooth_sigma=2.2)
+
+        edge_mag = np.hypot(cgx, cgy).astype(np.float32)
+        det_p92 = float(np.percentile(edge_mag, 92.0))
+        detail_norm = np.clip(edge_mag / (det_p92 + 1e-6), 0.0, 1.0)
+        detail_norm = gaussian_filter(detail_norm, sigma=1.2).astype(np.float32)
+        if cache is not None:
+            cache.save_npz(
+                field_key,
+                {
+                    "theta_flow": theta_flow.astype(np.float32),
+                    "theta_contour_etf": theta_contour_etf.astype(np.float32),
+                    "cgx": cgx.astype(np.float32),
+                    "cgy": cgy.astype(np.float32),
+                    "edge_mag": edge_mag,
+                    "detail_norm": detail_norm,
+                    "nx": nx.astype(np.float32),
+                    "ny": ny.astype(np.float32),
+                    "nz": nz.astype(np.float32),
+                },
+            )
 
     dark_data = darkness.tolist()
-    edge_mag = np.hypot(cgx, cgy)
-    det_p92 = float(np.percentile(edge_mag, 92.0))
-    detail_norm = np.clip(edge_mag / (det_p92 + 1e-6), 0.0, 1.0)
-    detail_norm = gaussian_filter(detail_norm, sigma=1.2).astype(np.float32)
     detail_data = detail_norm.tolist()
 
     step_size = max(0.8, min(1.8, step_px * 0.25))
@@ -2321,108 +2653,168 @@ def build_plotter_layers(
 
     layers_out: List[Tuple[str, List[Polyline]]] = []
 
-    print("[3/4] Трассировка линий ETF, теневой перекрёстный штрих и крупные контуры...")
-    primary_grid = SpatialHash(w, h, max(2.0, step_px))
-    base_lines = trace_uniform_streamlines(
-        theta=theta_flow,
-        spacing=step_px,
-        grid=primary_grid,
-        seed_points=None,
-        mask_data=None,
-        mask_threshold=0.0,
-        seed_ratio=0.80,
-        test_ratio=0.56,
-        step_size=step_size,
-        min_length=max(min_length, step_px * 1.0),
-        max_steps=max_steps,
-        rng=rng,
+    print(_tr(cache.lang if cache else "en", "[3/4] Tracing ETF lines, shadow cross-hatch and major contours...", "[3/4] Трассировка линий ETF, теневой перекрёстный штрих и крупные контуры..."))
+    base_key = _cache_key(
+        "plotter_base",
+        {
+            "field": field_key,
+            "step_px": round(float(step_px), 4),
+            "step_size": round(float(step_size), 4),
+            "min_length": round(float(min_length), 4),
+            "max_steps": int(max_steps),
+            "use_sort": bool(use_sort),
+            "seed": int(seed_val),
+        },
     )
-    if use_sort and len(base_lines) <= 4000:
-        base_lines = sort_polylines_nearest(base_lines)
+    base_lines = cache.load_pkl(base_key) if cache is not None else None
+    if base_lines is not None:
+        if cache is not None:
+            cache.log_hit("layer-1-etf-shading base lines", "базовые линии layer-1-etf-shading")
+    else:
+        primary_grid = SpatialHash(w, h, max(2.0, step_px))
+        base_lines = trace_uniform_streamlines(
+            theta=theta_flow,
+            spacing=step_px,
+            grid=primary_grid,
+            seed_points=None,
+            mask_data=None,
+            mask_threshold=0.0,
+            seed_ratio=0.80,
+            test_ratio=0.56,
+            step_size=step_size,
+            min_length=max(min_length, step_px * 1.0),
+            max_steps=max_steps,
+            rng=random.Random(seed_val + 101),
+        )
+        if use_sort and len(base_lines) <= 4000:
+            base_lines = sort_polylines_nearest(base_lines)
+        if cache is not None:
+            cache.save_pkl(base_key, base_lines)
+
     dashed_primary: List[Polyline] = []
     for ln in base_lines:
         for seg in dash_modulate_line(
             ln, dark_data, w, h, cycle_len, solid_threshold, min_dash_len, rng, detail_data=detail_data
         ):
             dashed_primary.append(rdp_simplify(seg, simplify_tol))
-    print(f"      layer-1-etf-shading: {len(dashed_primary)} штрихов")
+    print(f"      layer-1-etf-shading: {len(dashed_primary)}")
     layers_out.append(("layer-1-etf-shading", dashed_primary))
 
     if use_shadow_fill:
-        # Плотный проход в глубоких тенях (зрачки, корни ресниц, брови, ноздри) с собственной сеткой
-        shadow_sp = max(1.7, step_px * 0.44)
-        shadow_grid = SpatialHash(w, h, shadow_sp)
-        shadow_thr = max(0.56, solid_threshold - 0.10)
-        shadow_lines = trace_uniform_streamlines(
-            theta=theta_flow,
-            spacing=shadow_sp,
-            grid=shadow_grid,
-            seed_points=None,
-            mask_data=dark_data,
-            mask_threshold=shadow_thr,
-            seed_ratio=0.84,
-            test_ratio=0.58,
-            step_size=max(0.65, step_size * 0.78),
-            min_length=max(2.6, step_px * 0.65),
-            max_steps=max_steps,
-            rng=rng,
+        shadow_key = _cache_key(
+            "plotter_shadow",
+            {
+                "field": field_key,
+                "darkness": darkness_sig,
+                "step_px": round(float(step_px), 4),
+                "solid_threshold": round(float(solid_threshold), 4),
+                "max_steps": int(max_steps),
+                "simplify_tol": round(float(simplify_tol), 4),
+                "use_sort": bool(use_sort),
+                "seed": int(seed_val),
+            },
         )
-        shadow_simp = [rdp_simplify(ln, simplify_tol) for ln in shadow_lines]
-        if use_sort and len(shadow_simp) <= 3500:
-            shadow_simp = sort_polylines_nearest(shadow_simp)
-        print(f"      layer-2-shadow-fill: {len(shadow_simp)} штрихов")
-        layers_out.append(("layer-2-shadow-fill", shadow_simp))
+        cached_sh = cache.load_pkl(shadow_key) if cache is not None else None
+        if cached_sh is not None:
+            shadow_simp, deep_simp = cached_sh
+            if cache is not None:
+                cache.log_hit("shadow fill & deep cross-hatch", "теневой слой и перекрёстный штрих")
+        else:
+            shadow_sp = max(1.7, step_px * 0.44)
+            shadow_grid = SpatialHash(w, h, shadow_sp)
+            shadow_thr = max(0.56, solid_threshold - 0.10)
+            shadow_lines = trace_uniform_streamlines(
+                theta=theta_flow,
+                spacing=shadow_sp,
+                grid=shadow_grid,
+                seed_points=None,
+                mask_data=dark_data,
+                mask_threshold=shadow_thr,
+                seed_ratio=0.84,
+                test_ratio=0.58,
+                step_size=max(0.65, step_size * 0.78),
+                min_length=max(2.6, step_px * 0.65),
+                max_steps=max_steps,
+                rng=random.Random(seed_val + 202),
+            )
+            shadow_simp = [rdp_simplify(ln, simplify_tol) for ln in shadow_lines]
+            if use_sort and len(shadow_simp) <= 3500:
+                shadow_simp = sort_polylines_nearest(shadow_simp)
 
-        # Короткий перекрёстный штрих только в самых тёмных акцентах для тонального объёма без рамок
-        deep_sp = max(1.8, step_px * 0.50)
-        deep_grid = SpatialHash(w, h, deep_sp)
-        theta_cross = (theta_flow + math.radians(52.0)).astype(np.float32)
-        deep_lines = trace_uniform_streamlines(
-            theta=theta_cross,
-            spacing=deep_sp,
-            grid=deep_grid,
-            seed_points=None,
-            mask_data=dark_data,
-            mask_threshold=min(0.88, max(0.72, solid_threshold + 0.08)),
-            seed_ratio=0.84,
-            test_ratio=0.58,
-            step_size=max(0.65, step_size * 0.78),
-            min_length=max(2.4, step_px * 0.6),
-            max_steps=max(40, int(round(max_steps * 0.35))),
-            rng=rng,
-        )
-        deep_simp = [rdp_simplify(ln, simplify_tol) for ln in deep_lines]
-        if use_sort and len(deep_simp) <= 3000:
-            deep_simp = sort_polylines_nearest(deep_simp)
-        print(f"      layer-2b-deep-cross: {len(deep_simp)} штрихов")
+            deep_sp = max(1.8, step_px * 0.50)
+            deep_grid = SpatialHash(w, h, deep_sp)
+            theta_cross = (theta_flow + math.radians(52.0)).astype(np.float32)
+            deep_lines = trace_uniform_streamlines(
+                theta=theta_cross,
+                spacing=deep_sp,
+                grid=deep_grid,
+                seed_points=None,
+                mask_data=dark_data,
+                mask_threshold=min(0.88, max(0.72, solid_threshold + 0.08)),
+                seed_ratio=0.84,
+                test_ratio=0.58,
+                step_size=max(0.65, step_size * 0.78),
+                min_length=max(2.4, step_px * 0.6),
+                max_steps=max(40, int(round(max_steps * 0.35))),
+                rng=random.Random(seed_val + 303),
+            )
+            deep_simp = [rdp_simplify(ln, simplify_tol) for ln in deep_lines]
+            if use_sort and len(deep_simp) <= 3000:
+                deep_simp = sort_polylines_nearest(deep_simp)
+            if cache is not None:
+                cache.save_pkl(shadow_key, (shadow_simp, deep_simp))
+
+        print(f"      layer-2-shadow-fill: {len(shadow_simp)}")
+        layers_out.append(("layer-2-shadow-fill", shadow_simp))
+        print(f"      layer-2b-deep-cross: {len(deep_simp)}")
         layers_out.append(("layer-2b-deep-cross", deep_simp))
 
     if use_contours:
-        edge_seeds = extract_contour_seeds(cgx, cgy, contour_percentile)
-        edge_thr = float(np.percentile(edge_mag, max(50.0, contour_percentile - 4.0)))
-        edge_mask = (edge_mag / (edge_thr + 1e-6)).tolist()
-        contour_spacing = max(2.8, step_px * 0.95)
-        contour_grid = SpatialHash(w, h, contour_spacing)
-        contour_lines = trace_uniform_streamlines(
-            theta=theta_contour_etf,
-            spacing=contour_spacing,
-            grid=contour_grid,
-            seed_points=edge_seeds[:14000],
-            mask_data=edge_mask,
-            mask_threshold=0.82,
-            seed_ratio=0.88,
-            test_ratio=0.64,
-            step_size=max(0.8, step_size * 0.85),
-            min_length=max(7.0, step_px * 1.6),
-            max_steps=max_steps,
-            rng=rng,
-            max_turn_deg=32.0,
-            turn_window_px=max(5.0, step_px * 1.3),
+        cnt_key = _cache_key(
+            "plotter_contours",
+            {
+                "field": field_key,
+                "step_px": round(float(step_px), 4),
+                "pct": round(float(contour_percentile), 3),
+                "max_steps": int(max_steps),
+                "simplify_tol": round(float(simplify_tol), 4),
+                "use_sort": bool(use_sort),
+                "seed": int(seed_val),
+            },
         )
-        contour_simp = [rdp_simplify(ln, simplify_tol) for ln in contour_lines]
-        if use_sort and len(contour_simp) <= 3000:
-            contour_simp = sort_polylines_nearest(contour_simp)
-        print(f"      layer-3-contours: {len(contour_simp)} контуров")
+        contour_simp = cache.load_pkl(cnt_key) if cache is not None else None
+        if contour_simp is not None:
+            if cache is not None:
+                cache.log_hit("layer-3-contours", "контуры layer-3-contours")
+        else:
+            edge_seeds = extract_contour_seeds(cgx, cgy, contour_percentile)
+            edge_thr = float(np.percentile(edge_mag, max(50.0, contour_percentile - 4.0)))
+            edge_mask = (edge_mag / (edge_thr + 1e-6)).tolist()
+            contour_spacing = max(2.8, step_px * 0.95)
+            contour_grid = SpatialHash(w, h, contour_spacing)
+            contour_lines = trace_uniform_streamlines(
+                theta=theta_contour_etf,
+                spacing=contour_spacing,
+                grid=contour_grid,
+                seed_points=edge_seeds[:14000],
+                mask_data=edge_mask,
+                mask_threshold=0.82,
+                seed_ratio=0.88,
+                test_ratio=0.64,
+                step_size=max(0.8, step_size * 0.85),
+                min_length=max(7.0, step_px * 1.6),
+                max_steps=max_steps,
+                rng=random.Random(seed_val + 404),
+                max_turn_deg=32.0,
+                turn_window_px=max(5.0, step_px * 1.3),
+            )
+            contour_simp = [rdp_simplify(ln, simplify_tol) for ln in contour_lines]
+            if use_sort and len(contour_simp) <= 3000:
+                contour_simp = sort_polylines_nearest(contour_simp)
+            if cache is not None:
+                cache.save_pkl(cnt_key, contour_simp)
+
+        print(f"      layer-3-contours: {len(contour_simp)}")
         layers_out.append(("layer-3-contours", contour_simp))
 
     return layers_out, nx, ny, nz
@@ -2963,16 +3355,31 @@ def main() -> None:
         print(t(f"Error: file '{input_path}' not found.", f"Ошибка: файл '{input_path}' не найден."), file=sys.stderr)
         sys.exit(1)
 
+    img_hash = hash_file_sha256(input_path)
+    cache_root = Path(args.cache_dir) if args.cache_dir else (output_path.parent / ".hatch_cache")
+    cache = DiskCache(cache_root, img_hash, enabled=not args.no_cache, lang=lang)
+    if args.clear_cache:
+        cache.clear_image()
+        print(t(f"Cleared cache for image hash {img_hash[:12]}.", f"Очищен кэш для изображения {img_hash[:12]}."))
+
     image = load_image_resized(str(input_path), args.max_size)
     w, h = image.size
     _, _, scale, _ = _svg_header_dims(w, h, args.width_mm)
 
     if args.depth_map:
-        print(t(f"[1/4] Loading cached depth map '{args.depth_map}'...", f"[1/4] Загрузка готовой карты глубины '{args.depth_map}'..."))
+        print(t(f"[1/4] Loading explicit depth map '{args.depth_map}'...", f"[1/4] Загрузка готовой карты глубины '{args.depth_map}'..."))
         raw_depth = load_depth_map(args.depth_map, (w, h))
     else:
-        raw_depth = estimate_depth(image, args.model, args.device)
+        depth_key = _cache_key("depth", {"max_size": int(args.max_size), "model": args.model})
+        cached_depth = cache.load_npz(depth_key)
+        if cached_depth is not None and "raw_depth" in cached_depth:
+            raw_depth = cached_depth["raw_depth"]
+            print(t(f"[1/4] Reused cached depth map (hash {img_hash[:12]})...", f"[1/4] Карта глубины загружена из кэша (хэш {img_hash[:12]})..."))
+        else:
+            raw_depth = estimate_depth(image, args.model, args.device)
+            cache.save_npz(depth_key, {"raw_depth": np.asarray(raw_depth, dtype=np.float32)})
     depth = normalize_depth(raw_depth, invert=args.invert_depth)
+    depth_sig = hash_array_sha256(depth)
 
     lum = compute_luminance(image)
     step_px = resolve_step_value(args, lum, depth)
@@ -3010,6 +3417,7 @@ def main() -> None:
         edge_boost=args.edge_boost,
         tone_corridor=(args.style in ("contour", "spiral")),
     )
+    darkness_sig = hash_array_sha256(darkness)
     rng = random.Random(args.seed)
     use_color = args.color_mode in ("pencil", "marker")
     palette: Optional[np.ndarray] = None
@@ -3018,11 +3426,49 @@ def main() -> None:
     if use_color:
         rgb_arr = prepare_color_array(image, color_sat)
         if palette_size > 0:
-            palette = quantize_palette_kmeans(rgb_arr, palette_size, args.seed)
-            print(t(f"      Quantized palette: {palette.shape[0]} colors", f"      Квантованная палитра: {palette.shape[0]} цветов"))
+            pal_key = _cache_key(
+                "palette",
+                {
+                    "max_size": int(args.max_size),
+                    "sat": round(float(color_sat), 4),
+                    "k": int(palette_size),
+                    "seed": int(args.seed),
+                },
+            )
+            cached_pal = cache.load_npz(pal_key)
+            if cached_pal is not None and "palette" in cached_pal:
+                palette = cached_pal["palette"]
+                cache.log_hit(f"palette ({palette.shape[0]} colors)", f"палитра ({palette.shape[0]} цветов)")
+            else:
+                palette = quantize_palette_kmeans(rgb_arr, palette_size, args.seed)
+                cache.save_npz(pal_key, {"palette": palette})
+                print(t(f"      Quantized palette: {palette.shape[0]} colors", f"      Квантованная палитра: {palette.shape[0]} цветов"))
 
     ink_accents: Optional[List[Polyline]] = None
     ink_w_px = max(0.55, min(1.6, step_px * 0.20))
+
+    def _get_ink_accents() -> List[Polyline]:
+        ink_key = _cache_key(
+            "ink_accents",
+            {
+                "darkness": darkness_sig,
+                "step_px": round(float(step_px), 4),
+                "max_steps": int(args.max_steps),
+                "simplify_tol": round(float(args.simplify_tol), 4),
+                "seed": int(args.seed),
+            },
+        )
+        cached_ink = cache.load_pkl(ink_key)
+        if cached_ink is not None:
+            cache.log_hit("ink accent strokes", "акценты туши")
+            return cached_ink
+        res = build_ink_accent_strokes(lum, darkness, step_px, args.max_steps, args.simplify_tol, random.Random(args.seed + 707))
+        cache.save_pkl(ink_key, res)
+        return res
+
+    def _print_cache_summary() -> None:
+        if cache.enabled and (cache.hits > 0 or cache.writes > 0):
+            print(t(f"Cache: {cache.hits} hit(s), {cache.writes} saved ({cache.dir}).", f"Кэш: попаданий {cache.hits}, записано {cache.writes} ({cache.dir})."))
 
     if args.style in ("contour", "spiral"):
         center = detect_focal_center(depth, args.center)
@@ -3046,6 +3492,8 @@ def main() -> None:
                 simplify_tol=args.simplify_tol,
                 scale=scale,
                 geoms_out=geoms_buf,
+                cache=cache,
+                depth_sig=depth_sig,
             )
             layers = [("layer-contour", paths)]
         else:
@@ -3064,6 +3512,8 @@ def main() -> None:
                 simplify_tol=args.simplify_tol,
                 scale=scale,
                 geoms_out=geoms_buf,
+                cache=cache,
+                depth_sig=depth_sig,
             )
             layers = [("layer-spiral", paths)]
 
@@ -3082,7 +3532,7 @@ def main() -> None:
                 args.seed,
             )
             if not args.no_color_ink:
-                ink_accents = build_ink_accent_strokes(lum, darkness, step_px, args.max_steps, args.simplify_tol, rng)
+                ink_accents = _get_ink_accents()
             total = write_color_ribbon_svg(
                 output_path, color_layers, w, h, args.width_mm, brush_opacity, args.bg_color, args.transparent_bg, ink_accents, ink_w_px
             )
@@ -3092,6 +3542,7 @@ def main() -> None:
             )
         size_kb = os.path.getsize(output_path) / 1024.0
         print(t(f"Done: {total} ribbons, {size_kb:.1f} KB.", f"Готово: {total} лент, {size_kb:.1f} КБ."))
+        _print_cache_summary()
         return
 
     if args.style == "engraving":
@@ -3126,6 +3577,10 @@ def main() -> None:
             rng=rng,
             break_angle_deg=args.break_angle,
             geoms_by_layer=geoms_by_layer,
+            cache=cache,
+            depth_sig=depth_sig,
+            darkness_sig=darkness_sig,
+            seed_val=args.seed,
         )
         print(t(f"[4/4] Saving SVG to '{output_path}'...", f"[4/4] Сохранение SVG в '{output_path}'..."))
         if use_color and rgb_arr is not None and geoms_by_layer is not None:
@@ -3142,7 +3597,7 @@ def main() -> None:
                 args.seed,
             )
             if not args.no_color_ink:
-                ink_accents = build_ink_accent_strokes(lum, darkness, step_px, args.max_steps, args.simplify_tol, rng)
+                ink_accents = _get_ink_accents()
             total = write_color_ribbon_svg(
                 output_path, color_layers, w, h, args.width_mm, brush_opacity, args.bg_color, args.transparent_bg, ink_accents, ink_w_px
             )
@@ -3152,6 +3607,7 @@ def main() -> None:
             )
         size_kb = os.path.getsize(output_path) / 1024.0
         print(t(f"Done: {total} strokes, {size_kb:.1f} KB.", f"Готово: {total} штрихов, {size_kb:.1f} КБ."))
+        _print_cache_summary()
         return
 
     # Mode 4: plotter (ETF + dashes + shadow cross-hatch + major contours)
@@ -3173,6 +3629,10 @@ def main() -> None:
         max_steps=args.max_steps,
         simplify_tol=args.simplify_tol,
         rng=rng,
+        cache=cache,
+        depth_sig=depth_sig,
+        darkness_sig=darkness_sig,
+        seed_val=args.seed,
     )
     if args.save_maps:
         save_debug_maps(output_path, depth, darkness, nx, ny, nz)
@@ -3187,7 +3647,7 @@ def main() -> None:
         else:
             brush_w_px = max(0.85, args.pen_width * 1.05)
         if not args.no_color_ink:
-            ink_accents = build_ink_accent_strokes(lum, darkness, step_px, args.max_steps, args.simplify_tol, rng)
+            ink_accents = _get_ink_accents()
         total_paths, total_points = write_color_stroke_svg(
             output_path=output_path,
             color_layers=color_strokes,
@@ -3216,6 +3676,7 @@ def main() -> None:
         )
     size_kb = os.path.getsize(output_path) / 1024.0
     print(t(f"Done: {total_paths} lines, {total_points} nodes, {size_kb:.1f} KB.", f"Готово: {total_paths} линий, {total_points} узлов, {size_kb:.1f} КБ."))
+    _print_cache_summary()
 
 
 if __name__ == "__main__":

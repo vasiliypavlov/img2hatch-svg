@@ -1,40 +1,36 @@
 #!/usr/bin/env python3
 """
-Генератор векторной гравюры и штриховки (SVG) по входному изображению.
+Vector engraving, hatching & colored pencil/marker SVG generator.
 
-Единый параметр частоты линий во всех режимах: --step (алиас --spacing).
-Поддерживает как явное значение в пикселях (например, --step 6.5),
-так и автоматический подбор по разрешению и детализации (--step auto, по умолчанию).
+Unified line-spacing parameter across all styles: --step (alias --spacing).
+Supports pixel values (e.g. --step 5.5) or automatic selection (--step auto).
 
-По умолчанию SVG сохраняется в пиксельных координатах (1 ед. SVG = 1 px).
-Если нужен вывод в миллиметрах (для печати/плоттера), передайте --width-mm 210.
+SVG coordinates default to pixels (1 SVG unit = 1 px).
+Pass --width-mm 210 to export in millimeters for print/plotter workflows.
 
-Поддерживаемые режимы (--style):
-  1. contour    — Изолинии глубины + мягкая радиальная опора (ленты <path fill>).
-  2. spiral     — Непрерывная спираль с рельефной деформацией по глубине (ленты <path fill>).
-  3. engraving  — Классическая двойная штриховка (резцовая гравюра):
-                  два гладких семейства под острым углом (--cross-angle 46 deg),
-                  мягкая передача светов без «выжженных» белых пятен,
-                  тонкие волосяные линии в светах и заостренные концы штрихов.
-  4. plotter    — Плоттер-совместимая штриховка фиксированной толщины (<path stroke>):
-                  поле направлений по структурному тензору изображения (ETF) с опорой
-                  на глубину в плоских зонах, штрих-пунктирная модуляция длины/паузы
-                  и непрерывные контурные линии по краям.
+Styles (--style):
+  1. contour    — Radially monotonic depth isolines (variable-width filled ribbons).
+  2. spiral     — Continuous depth-warped Archimedean spiral with bounded turn gaps.
+  3. engraving  — Classical acute-angle double/triple cross-hatching (continuous by default;
+                  pass --break-angle to split sharp bends).
+  4. plotter    — Fixed stroke width ETF hatching with dashing, deep shadow accents,
+                  and selective major contours.
 
-Примеры запуска:
-  python hatch_svg.py input.jpg output.svg --style contour --step auto
-  python hatch_svg.py input.jpg output.svg --style spiral --step 6.5 --depth-warp 3.0
-  python hatch_svg.py input.jpg output.svg --style engraving --step auto
-  python hatch_svg.py input.jpg output.svg --style engraving --step 6 --triple-hatch
-  python hatch_svg.py input.jpg output.svg --style plotter --step auto --pen-width 1.15
-  python hatch_svg.py input.jpg output.svg --style plotter --step 5.5 --width-mm 210 --pen-width-mm 0.25
-  python hatch_svg.py input.jpg output.svg --model Intel/dpt-swinv2-tiny-256 --save-maps
+Color modes (--color-mode):
+  - mono    — Classic monochrome SVG (default).
+  - pencil  — Layered colored pencil strokes with quantized palette and soft opacity.
+  - marker  — Broad overlapping alcohol-marker strokes painted light-to-dark.
+
+CLI help defaults to English and switches to Russian automatically on ru locales
+(or explicitly via --lang en / --lang ru).
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import deque
+import ctypes
+import locale
 import math
 import os
 import random
@@ -49,6 +45,35 @@ from scipy.ndimage import convolve, gaussian_filter, gaussian_filter1d, map_coor
 
 Point = Tuple[float, float]
 Polyline = List[Point]
+RibbonGeom = Tuple[Polyline, List[float], bool]
+
+
+def detect_cli_lang(requested: str = "auto") -> str:
+    req = str(requested or "auto").strip().lower()
+    if req in ("en", "ru"):
+        return req
+    for key in ("HATCH_LANG", "LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"):
+        val = os.environ.get(key, "").strip().lower()
+        if val.startswith("ru"):
+            return "ru"
+    if os.name == "nt":
+        try:
+            lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage()  # type: ignore[attr-defined]
+            if (int(lang_id) & 0x3FF) == 0x19:
+                return "ru"
+        except Exception:
+            pass
+    try:
+        loc_info = locale.getlocale()
+        if loc_info and loc_info[0] and str(loc_info[0]).lower().startswith("ru"):
+            return "ru"
+    except Exception:
+        pass
+    return "en"
+
+
+def _tr(lang: str, en_text: str, ru_text: str) -> str:
+    return ru_text if lang == "ru" else en_text
 
 
 class _HelpFormatter(argparse.RawDescriptionHelpFormatter):
@@ -57,7 +82,41 @@ class _HelpFormatter(argparse.RawDescriptionHelpFormatter):
 
 
 def parse_args() -> argparse.Namespace:
-    description = """Генератор векторной гравюры и штриховки (SVG) из фотографии.
+    # Pre-parse --lang so --help / -h prints in the selected/detected language immediately
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--lang", type=str, default="auto", choices=["auto", "en", "ru"])
+    pre_ns, _ = pre.parse_known_args()
+    lang = detect_cli_lang(pre_ns.lang)
+
+    def t(en_s: str, ru_s: str) -> str:
+        return _tr(lang, en_s, ru_s)
+
+    description = t(
+        """Vector engraving, hatching & colored pencil/marker SVG generator from a photo.
+
+Estimates monocular depth with a single neural model (no second normal model),
+computes a structure tensor flow (ETF) / depth-normal field, and exports a clean
+layered SVG with uniform line density.
+
+Coordinates default to pixels (1 SVG unit = 1 px).
+Pass --width-mm to export physical millimeter dimensions for print or plotters.
+
+Styles (--style):
+  contour    Radially monotonic depth isolines (<path fill> ribbons).
+             Eliminates empty oval islands and stretched white slope gaps.
+  spiral     Continuous depth-warped spiral (<path fill> ribbons) with bounded
+             turn gaps and non-crossing ring-buffer guard.
+  engraving  Classical acute-angle double/triple cross-hatching (<path fill>).
+             Continuous ribbons by default; optional --break-angle splits kinks.
+  plotter    Fixed stroke width (<path stroke>), ETF dashed shading, tight shadow
+             cross-hatching in eyes/lashes/brows, and selective major contours.
+
+Color modes (--color-mode):
+  mono       Classic monochrome output (default).
+  pencil     Soft layered colored pencil strokes with palette quantization.
+  marker     Broad overlapping alcohol-marker strokes layered light-to-dark.
+""",
+        """Генератор векторной гравюры, штриховки и цветного рисунка (карандаш/маркер) в SVG.
 
 Скрипт оценивает карту глубины одной нейросетью (без второй модели нормалей),
 строит градиентное поле/структурный тензор изображения (ETF) и создаёт готовый
@@ -67,43 +126,82 @@ def parse_args() -> argparse.Namespace:
 Чтобы получить физический масштаб в миллиметрах (печать/плоттер), укажите --width-mm.
 
 Режимы (--style):
-  contour    Изолинии глубины + радиальная опора (ленты <path fill>).
-             Монотонное поле без «островков» и пустых белых пятен на склонах.
+  contour    Радиально-монотонные изолинии глубины (ленты <path fill>).
+             Без «островков» и пустых белых пятен на склонах.
   spiral     Непрерывная спираль с рельефной деформацией (ленты <path fill>).
-             Ограниченный зазор между витками без самопересечений и провалов.
-  engraving  Классическая двойная резцовая штриховка (ленты <path fill>).
-             Два семейства под острым углом, мягкие света и заострённые концы.
+             Двустороннее ограничение зазора между витками без пересечений.
+  engraving  Классическая двойная/тройная гравюра (ленты <path fill>).
+             Цельные линии по умолчанию; опциональный --break-angle режет заломы.
   plotter    Фиксированная толщина линии (<path stroke>), ETF + штрих-пунктир,
-             плотные перекрёстные акценты в глубоких тенях и крупные контуры.
-"""
+             перекрёстные акценты в глубоких тенях и крупные контуры.
 
-    epilog = """Примеры запуска:
-  1) Автоматический шаг (рекомендуется для первого прогона):
+Цветовые режимы (--color-mode):
+  mono       Классический монохромный SVG (по умолчанию).
+  pencil     Слоистый цветной карандаш с квантованной палитрой и мягкой прозрачностью.
+  marker     Широкие перекрывающиеся мазки спиртового маркера (от светлых к тёмным).
+""",
+    )
+
+    epilog = t(
+        """Examples:
+  1) Auto step + save depth map for fast re-runs:
      python hatch_svg.py photo.jpg out.svg --style contour --step auto --save-maps
 
-  2) Повторный запуск с готовой картой глубины (быстро, без повторного запуска модели):
+  2) Re-use cached depth map (skips neural inference):
      python hatch_svg.py photo.jpg out_dense.svg --style contour --step 4.8 --depth-map out_depth.png
      python hatch_svg.py photo.jpg spiral.svg --style spiral --step 5.5 --depth-warp 3.0 --depth-map out_depth.png
 
-  3) Классическая двойная и тройная гравюра (резцовый стиль):
-     python hatch_svg.py photo.jpg eng.svg --style engraving --step auto
-     python hatch_svg.py photo.jpg eng3.svg --style engraving --step 2.6 --cross-angle 44 --triple-hatch --depth-map out_depth.png
+  3) Classical engraving (continuous by default, or opt-in sharp-bend break):
+     python hatch_svg.py photo.jpg eng.svg --style engraving --step auto --depth-map out_depth.png
+     python hatch_svg.py photo.jpg eng_brk.svg --style engraving --step 2.4 --break-angle 45 --depth-map out_depth.png
 
-  4) Плоттер / перо с экспортом под формат A4 (в миллиметрах):
+  4) Colored pencil & alcohol marker output:
+     python hatch_svg.py photo.jpg pencil.svg --style engraving --step 2.8 --color-mode pencil --palette-size 24 --depth-map out_depth.png
+     python hatch_svg.py photo.jpg marker.svg --style contour --step 5.5 --color-mode marker --palette-size 18 --depth-map out_depth.png
+     python hatch_svg.py photo.jpg marker_pen.svg --style plotter --step 5.0 --color-mode marker --depth-map out_depth.png
+
+  5) Plotter / fineliner A4 export (mm):
      python hatch_svg.py photo.jpg pen.svg --style plotter --step 5.0 --width-mm 210 --pen-width-mm 0.25 --depth-map out_depth.png
 
-  5) Плоттер без контурного слоя и с более мягким штрихом:
-     python hatch_svg.py photo.jpg pen_soft.svg --style plotter --step 4.5 --dash-cycle 1.8 --no-contours --depth-map out_depth.png
+  6) Switch to lighter Intel DPT model / force help language:
+     python hatch_svg.py photo.jpg out.svg --model Intel/dpt-swinv2-tiny-256 --device auto
+     python hatch_svg.py --lang ru --help
 
-  6) Смена модели глубины на более лёгкую (Intel DPT):
-     python hatch_svg.py photo.jpg out.svg --style engraving --model Intel/dpt-swinv2-tiny-256 --device auto
+Tip on --step (alias --spacing, in pixels at ~1024 px side):
+  • contour / spiral: 4.5–7.0 px
+  • engraving:        2.0–3.5 px
+  • plotter:          4.0–6.0 px
+""",
+        """Примеры запуска:
+  1) Автоматический шаг + сохранение карты глубины для быстрых повторов:
+     python hatch_svg.py photo.jpg out.svg --style contour --step auto --save-maps
 
-Подсказка по --step (алиас --spacing):
-  • Для contour / spiral обычно хорошо работает 4.5–7.0 px (при стороне ~1024 px).
-  • Для engraving лучше всего смотрится 2.0–3.5 px.
-  • Для plotter обычно оптимально 4.0–6.0 px.
-  • Значение 'auto' подбирает шаг автоматически по размеру и детализации кадра.
-"""
+  2) Повторный запуск с готовой картой глубины (без запуска нейросети):
+     python hatch_svg.py photo.jpg out_dense.svg --style contour --step 4.8 --depth-map out_depth.png
+     python hatch_svg.py photo.jpg spiral.svg --style spiral --step 5.5 --depth-warp 3.0 --depth-map out_depth.png
+
+  3) Классическая гравюра (цельные линии по умолчанию или опциональный разрыв изгиба):
+     python hatch_svg.py photo.jpg eng.svg --style engraving --step auto --depth-map out_depth.png
+     python hatch_svg.py photo.jpg eng_brk.svg --style engraving --step 2.4 --break-angle 45 --depth-map out_depth.png
+
+  4) Цветной карандаш и маркер:
+     python hatch_svg.py photo.jpg pencil.svg --style engraving --step 2.8 --color-mode pencil --palette-size 24 --depth-map out_depth.png
+     python hatch_svg.py photo.jpg marker.svg --style contour --step 5.5 --color-mode marker --palette-size 18 --depth-map out_depth.png
+     python hatch_svg.py photo.jpg marker_pen.svg --style plotter --step 5.0 --color-mode marker --depth-map out_depth.png
+
+  5) Плоттер / перо с экспортом под A4 (в миллиметрах):
+     python hatch_svg.py photo.jpg pen.svg --style plotter --step 5.0 --width-mm 210 --pen-width-mm 0.25 --depth-map out_depth.png
+
+  6) Смена модели на Intel DPT / ручной выбор языка справки:
+     python hatch_svg.py photo.jpg out.svg --model Intel/dpt-swinv2-tiny-256 --device auto
+     python hatch_svg.py --lang en --help
+
+Подсказка по --step (алиас --spacing, в пикселях при стороне ~1024 px):
+  • contour / spiral: 4.5–7.0 px
+  • engraving:        2.0–3.5 px
+  • plotter:          4.0–6.0 px
+""",
+    )
 
     parser = argparse.ArgumentParser(
         prog="hatch_svg.py",
@@ -112,15 +210,15 @@ def parse_args() -> argparse.Namespace:
         formatter_class=_HelpFormatter,
     )
 
-    g_io = parser.add_argument_group("Основные параметры (ввод, вывод и режим)")
-    g_io.add_argument("input", type=str, help="Входное изображение (JPG, PNG, WebP).")
-    g_io.add_argument("output", type=str, help="Путь для сохранения итогового SVG.")
+    g_io = parser.add_argument_group(t("Core (input, output, mode, language)", "Основные параметры (ввод, вывод, режим, язык)"))
+    g_io.add_argument("input", type=str, help=t("Input image path (JPG, PNG, WebP).", "Входное изображение (JPG, PNG, WebP)."))
+    g_io.add_argument("output", type=str, help=t("Output SVG path.", "Путь для сохранения итогового SVG."))
     g_io.add_argument(
         "--style",
         type=str,
         default="contour",
         choices=["contour", "spiral", "engraving", "plotter"],
-        help="Режим генерации SVG (по умолчанию: contour).",
+        help=t("Generation style (default: contour).", "Режим генерации SVG (по умолчанию: contour)."),
     )
     g_io.add_argument(
         "--step",
@@ -128,264 +226,325 @@ def parse_args() -> argparse.Namespace:
         dest="step",
         type=str,
         default="auto",
-        help="Базовый шаг между линиями в пикселях (>= 1.2) либо 'auto' (по умолчанию: auto).",
+        help=t("Base line spacing in pixels (>= 1.2) or 'auto' (default: auto).", "Базовый шаг между линиями в пикселях (>= 1.2) либо 'auto' (по умолчанию: auto)."),
+    )
+    g_io.add_argument(
+        "--lang",
+        type=str,
+        default="auto",
+        choices=["auto", "en", "ru"],
+        help=t("CLI help & log language (default: auto — English, Russian on ru locales).", "Язык справки и логов CLI (по умолчанию: auto — английский, русский при локали ru)."),
     )
 
-    g_depth = parser.add_argument_group("Модель глубины и кэширование карт")
+    g_color = parser.add_argument_group(t("Color mode (colored pencil & alcohol marker)", "Цветной режим (карандаш и маркер)"))
+    g_color.add_argument(
+        "--color-mode",
+        type=str,
+        default="mono",
+        choices=["mono", "pencil", "marker"],
+        help=t("Color rendering mode: mono, pencil, or marker (default: mono).", "Режим окраски: mono, pencil или marker (по умолчанию: mono)."),
+    )
+    g_color.add_argument(
+        "--palette-size",
+        type=int,
+        default=None,
+        help=t("Quantized palette size (2..64, or 0 for continuous colors; auto: 24 pencil, 18 marker).", "Размер палитры (2..64, или 0 без квантования; авто: 24 pencil, 18 marker)."),
+    )
+    g_color.add_argument(
+        "--color-split-delta",
+        type=float,
+        default=None,
+        help=t("RGB distance (0..1) before splitting a line into a new colored stroke (auto: 0.16 pencil, 0.13 marker).", "Порог разницы цвета RGB (0..1) для деления линии на мазки (авто: 0.16 pencil, 0.13 marker)."),
+    )
+    g_color.add_argument(
+        "--brush-opacity",
+        type=float,
+        default=None,
+        help=t("Stroke/ribbon opacity in color modes, 0.1..1.0 (auto: 0.68 pencil, 0.78 marker).", "Прозрачность мазков в цветном режиме, 0.1..1.0 (авто: 0.68 pencil, 0.78 marker)."),
+    )
+    g_color.add_argument(
+        "--marker-width-mult",
+        type=float,
+        default=1.22,
+        help=t("Width overlap multiplier for marker strokes (default: 1.22).", "Множитель толщины для перекрытия мазков маркера (по умолчанию: 1.22)."),
+    )
+    g_color.add_argument(
+        "--color-saturation",
+        type=float,
+        default=None,
+        help=t("Color saturation boost compensating white paper gap (auto: 1.08 pencil, 1.14 marker).", "Усиление насыщенности цвета (авто: 1.08 pencil, 1.14 marker)."),
+    )
+    g_color.add_argument(
+        "--no-color-ink",
+        action="store_true",
+        help=t("Disable subtle dark ink accents in deep shadow details (pupils/lashes/nostrils).", "Отключить тонкие тёмные акценты в глубоких тенях (зрачки/ресницы/ноздри)."),
+    )
+
+    g_depth = parser.add_argument_group(t("Depth model & caching", "Модель глубины и кэширование карт"))
     g_depth.add_argument(
         "--model",
         type=str,
         default="depth-anything/Depth-Anything-V2-Small-hf",
-        help=(
-            "ID модели глубины Hugging Face "
-            "(по умолчанию: depth-anything/Depth-Anything-V2-Small-hf; "
-            "лёгкая альтернатива: Intel/dpt-swinv2-tiny-256)."
+        help=t(
+            "Hugging Face depth model ID (default: depth-anything/Depth-Anything-V2-Small-hf; lighter: Intel/dpt-swinv2-tiny-256).",
+            "ID модели глубины Hugging Face (по умолчанию: depth-anything/Depth-Anything-V2-Small-hf; легче: Intel/dpt-swinv2-tiny-256).",
         ),
     )
     g_depth.add_argument(
         "--depth-map",
         type=str,
         default=None,
-        help="Путь к готовой ч/б карте глубины PNG/JPG (пропускает запуск нейросети).",
+        help=t("Path to a precomputed grayscale depth map PNG/JPG (skips neural inference).", "Путь к готовой ч/б карте глубины PNG/JPG (пропускает запуск нейросети)."),
     )
     g_depth.add_argument(
         "--invert-depth",
         action="store_true",
-        help="Инвертировать глубину (если на карте чёрный = близко, белый = далеко).",
+        help=t("Invert depth values (use if dark = near, bright = far).", "Инвертировать глубину (если чёрный = близко, белый = далеко)."),
     )
     g_depth.add_argument(
         "--save-maps",
         action="store_true",
-        help="Сохранить *_depth.png, *_tone.png (и *_normals.png в plotter) рядом с SVG.",
+        help=t("Save *_depth.png, *_tone.png (and *_normals.png in plotter) next to output.", "Сохранить *_depth.png, *_tone.png (и *_normals.png в plotter) рядом с SVG."),
     )
     g_depth.add_argument(
         "--device",
         type=str,
         default="auto",
         choices=["auto", "cpu", "cuda", "mps"],
-        help="Устройство вычисления глубины (по умолчанию: auto).",
+        help=t("Compute device for depth estimation (default: auto).", "Устройство вычисления глубины (по умолчанию: auto)."),
     )
 
-    g_svg = parser.add_argument_group("Размер холста и цвета SVG")
+    g_svg = parser.add_argument_group(t("SVG canvas & colors", "Размер холста и цвета SVG"))
     g_svg.add_argument(
         "--max-size",
         type=int,
         default=1024,
-        help="Максимальная сторона входного фото в пикселях при обработке (по умолчанию: 1024).",
+        help=t("Max processed image side in pixels (default: 1024).", "Максимальная сторона фото при обработке, px (по умолчанию: 1024)."),
     )
     g_svg.add_argument(
         "--width-mm",
         type=float,
         default=None,
-        help="Физическая ширина SVG в мм (без ключа вывод идёт в пикселях 1:1).",
+        help=t("Physical SVG width in mm (omitted = pixel coordinates 1:1).", "Физическая ширина SVG в мм (без ключа — пиксели 1:1)."),
     )
     g_svg.add_argument(
         "--stroke-color",
         type=str,
         default="#111111",
-        help="Цвет линий/лент в SVG, HEX (по умолчанию: #111111).",
+        help=t("Line/ribbon HEX color for mono mode (default: #111111).", "Цвет линий/лент HEX для монохрома (по умолчанию: #111111)."),
     )
     g_svg.add_argument(
         "--bg-color",
         type=str,
         default="#ffffff",
-        help="Цвет фона SVG, HEX (по умолчанию: #ffffff).",
+        help=t("SVG background HEX color (default: #ffffff).", "Цвет фона SVG, HEX (по умолчанию: #ffffff)."),
     )
     g_svg.add_argument(
         "--transparent-bg",
         action="store_true",
-        help="Не добавлять фоновый прямоугольник <rect> в SVG.",
+        help=t("Do not emit a background <rect> element.", "Не добавлять фоновый прямоугольник <rect> в SVG."),
     )
 
-    g_tone = parser.add_argument_group("Тон, контраст и геометрия кривых (общие)")
+    g_tone = parser.add_argument_group(t("Tone, contrast & curve geometry (shared)", "Тон, контраст и геометрия кривых (общие)"))
     g_tone.add_argument(
         "--depth-sigma",
         type=float,
         default=None,
-        help="Сглаживание карты глубины (авто: 6.0 contour/spiral, ~2%% стороны engraving, 3.0 plotter).",
+        help=t("Depth smoothing sigma (auto: 6.0 contour/spiral, ~2%% side engraving, 3.0 plotter).", "Сглаживание карты глубины (авто: 6.0 contour/spiral, ~2%% стороны engraving, 3.0 plotter)."),
     )
     g_tone.add_argument(
         "--gamma",
         type=float,
         default=None,
-        help="Гамма темноты; ниже = плотнее средние тона (авто: 1.02 contour/spiral, 0.92 engraving, 0.95 plotter).",
+        help=t("Darkness gamma; lower = denser midtones (auto: 1.02 contour/spiral, 0.92 engraving, 0.95 plotter).", "Гамма темноты; ниже = плотнее полутона (авто: 1.02 contour/spiral, 0.92 engraving, 0.95 plotter)."),
     )
     g_tone.add_argument(
         "--contrast",
         type=float,
         default=None,
-        help="Контраст яркости (авто: 1.04 contour/spiral, 1.00 engraving, 1.08 plotter).",
+        help=t("Luminance contrast (auto: 1.04 contour/spiral, 1.00 engraving, 1.08 plotter).", "Контраст яркости (авто: 1.04 contour/spiral, 1.00 engraving, 1.08 plotter)."),
     )
     g_tone.add_argument(
         "--edge-boost",
         type=float,
         default=None,
-        help="Подчёркивание стыков глубины (авто: 0.0 contour/spiral, 0.12 engraving/plotter).",
+        help=t("Depth-edge darkening boost (auto: 0.0 contour/spiral, 0.12 engraving/plotter).", "Подчёркивание стыков глубины (авто: 0.0 contour/spiral, 0.12 engraving/plotter)."),
     )
     g_tone.add_argument(
         "--tone-sigma",
         type=float,
         default=0.45,
-        help="Микро-сглаживание яркости перед расчётом тона; 0 = выкл. (по умолчанию: 0.45).",
+        help=t("Micro-smoothing before tone sampling; 0 = off (default: 0.45).", "Микро-сглаживание яркости перед расчётом тона; 0 = выкл. (по умолчанию: 0.45)."),
     )
     g_tone.add_argument(
         "--sharpen",
         type=float,
         default=0.35,
-        help="Усиление локальной резкости деталей: глаза, брови, губы (по умолчанию: 0.35).",
+        help=t("Local detail sharpening for eyes/brows/lips (default: 0.35).", "Усиление локальной резкости деталей (по умолчанию: 0.35)."),
     )
     g_tone.add_argument(
         "--simplify-tol",
         type=float,
         default=None,
-        help="Допуск упрощения контуров RDP в пикселях (по умолчанию: авто от шага).",
+        help=t("RDP simplification tolerance in pixels (default: auto from step).", "Допуск упрощения контуров RDP, px (по умолчанию: авто от шага)."),
     )
     g_tone.add_argument(
         "--min-length",
         type=float,
         default=None,
-        help="Минимальная длина штриха/изолинии в пикселях (по умолчанию: авто от шага).",
+        help=t("Minimum stroke/isoline length in pixels (default: auto from step).", "Минимальная длина штриха/изолинии, px (по умолчанию: авто от шага)."),
     )
     g_tone.add_argument(
         "--seed",
         type=int,
         default=42,
-        help="Seed генератора случайных чисел для воспроизводимости (по умолчанию: 42).",
+        help=t("Random seed for reproducible output (default: 42).", "Seed генератора случайных чисел (по умолчанию: 42)."),
     )
 
-    g_cs = parser.add_argument_group("Режимы contour и spiral (ленты по глубине и спираль)")
+    g_cs = parser.add_argument_group(t("contour & spiral options", "Режимы contour и spiral"))
     g_cs.add_argument(
         "--center",
         type=str,
         default=None,
-        help="Центр опоры/спирали 'x,y' в долях кадра (напр. 0.50,0.48) или пикселях. Авто = по лицу/ближайшей зоне.",
+        help=t("Focal center 'x,y' as frame fraction (e.g. 0.50,0.48) or pixels. Auto = closest central region.", "Центр опоры/спирали 'x,y' в долях кадра (напр. 0.50,0.48) или px. Авто = по лицу."),
     )
     g_cs.add_argument(
         "--min-width-ratio",
         type=float,
         default=0.17,
-        help="Мин. толщина ленты в светах как доля локального зазора между линиями (по умолчанию: 0.17).",
+        help=t("Min ribbon width in highlights as fraction of local gap (default: 0.17).", "Мин. толщина ленты в светах как доля локального зазора (по умолчанию: 0.17)."),
     )
     g_cs.add_argument(
         "--max-width-ratio",
         type=float,
         default=None,
-        help="Макс. толщина ленты в тенях как доля локального зазора (авто: 0.81 contour/spiral, 0.76 engraving).",
+        help=t("Max ribbon width in shadows as fraction of local gap (auto: 0.81 contour/spiral, 0.76 engraving).", "Макс. толщина ленты в тенях как доля локального зазора (авто: 0.81 contour/spiral, 0.76 engraving)."),
     )
     g_cs.add_argument(
         "--depth-weight",
         type=float,
         default=0.55,
-        help="Сила рельефного изгиба изолиний в режиме contour; безопасный монотонный предел (по умолчанию: 0.55).",
+        help=t("Monotonic relief bend strength for contour (default: 0.55).", "Сила монотонного рельефного изгиба в contour (по умолчанию: 0.55)."),
     )
     g_cs.add_argument(
         "--depth-warp",
         type=float,
         default=2.6,
-        help="Амплитуда рельефного смещения витков в шагах для режима spiral (по умолчанию: 2.6).",
+        help=t("Spiral turn warp amplitude in steps (default: 2.6).", "Амплитуда рельефного смещения витков спирали в шагах (по умолчанию: 2.6)."),
     )
     g_cs.add_argument(
         "--invert-warp",
         action="store_true",
-        help="Инвертировать знак рельефной деформации витков в режиме spiral.",
+        help=t("Invert spiral relief warp sign.", "Инвертировать знак рельефной деформации спирали."),
     )
 
-    g_eng = parser.add_argument_group("Режим engraving (классическая двойная/тройная гравюра)")
+    g_eng = parser.add_argument_group(t("engraving options (double/triple cross-hatch)", "Режим engraving (двойная/тройная гравюра)"))
     g_eng.add_argument(
         "--cross-angle",
         type=float,
         default=46.0,
-        help="Угол между первым и вторым семейством штрихов в градусах, 15..75 (по умолчанию: 46).",
+        help=t("Angle between primary & secondary hatch layers in degrees, 15..75 (default: 46).", "Угол между 1-м и 2-м семейством штрихов, 15..75 град. (по умолчанию: 46)."),
     )
     g_eng.add_argument(
         "--primary-threshold",
         type=float,
         default=0.015,
-        help="Порог темноты (0..1) появления 1-го слоя штриховки (по умолчанию: 0.015).",
+        help=t("Darkness threshold (0..1) for primary hatch layer (default: 0.015).", "Порог темноты (0..1) появления 1-го слоя (по умолчанию: 0.015)."),
     )
     g_eng.add_argument(
         "--cross-threshold",
         type=float,
         default=0.38,
-        help="Порог темноты (0..1) включения 2-го перекрёстного слоя (по умолчанию: 0.38).",
+        help=t("Darkness threshold (0..1) for secondary cross-hatch layer (default: 0.38).", "Порог темноты (0..1) включения 2-го слоя (по умолчанию: 0.38)."),
     )
     g_eng.add_argument(
         "--hairline-ratio",
         type=float,
         default=0.045,
-        help="Толщина тончайших «волосяных» штрихов в светлой коже, доля шага; 0 = выкл. (по умолчанию: 0.045).",
+        help=t("Minimum hairline width in light skin as fraction of step; 0 = off (default: 0.045).", "Минимальная волосяная толщина в светах, доля шага; 0 = выкл. (по умолчанию: 0.045)."),
     )
     g_eng.add_argument(
         "--triple-hatch",
         action="store_true",
-        help="Добавить 3-й слой штриховки в самых глубоких тенях.",
+        help=t("Add a 3rd hatch family in deepest shadows.", "Добавить 3-й слой штриховки в самых глубоких тенях."),
     )
     g_eng.add_argument(
         "--flow-mix",
         type=float,
         default=0.50,
-        help="Баланс поля направлений: 0 = только изображение (ETF), 1 = только глубина (по умолчанию: 0.50).",
+        help=t("Orientation blend: 0 = image ETF only, 1 = depth only (default: 0.50).", "Баланс поля: 0 = только изображение (ETF), 1 = только глубина (по умолчанию: 0.50)."),
+    )
+    g_eng.add_argument(
+        "--break-angle",
+        type=float,
+        default=0.0,
+        help=t(
+            "Optional sharp-bend break angle in degrees (e.g. 30–50) to split hairline kinks; 0 = continuous lines (default: 0).",
+            "Порог угла для разрыва острых изгибов в градусах (напр. 30–50); 0 = цельные линии (по умолчанию: 0).",
+        ),
     )
 
-    g_plt = parser.add_argument_group("Режим plotter (фиксированное перо, штрих-пунктир и контуры)")
+    g_plt = parser.add_argument_group(t("plotter options (fixed pen, dashing & contours)", "Режим plotter (фиксированное перо, пунктир и контуры)"))
     g_plt.add_argument(
         "--pen-width",
         type=float,
         default=1.2,
-        help="Фиксированная толщина линии в пикселях (по умолчанию: 1.2).",
+        help=t("Fixed stroke width in pixels (default: 1.2).", "Фиксированная толщина линии в пикселях (по умолчанию: 1.2)."),
     )
     g_plt.add_argument(
         "--pen-width-mm",
         type=float,
         default=None,
-        help="Фиксированная толщина пера в мм (при совместном использовании с --width-mm).",
+        help=t("Fixed pen width in mm (used with --width-mm).", "Фиксированная толщина пера в мм (вместе с --width-mm)."),
     )
     g_plt.add_argument(
         "--flow-sigma",
         type=float,
         default=None,
-        help="Сглаживание поля направлений (авто: 3.0 plotter, ~2.2%% стороны для engraving).",
+        help=t("Direction field smoothing sigma (auto: 3.0 plotter, ~2.2%% side engraving).", "Сглаживание поля направлений (авто: 3.0 plotter, ~2.2%% стороны engraving)."),
     )
     g_plt.add_argument(
         "--dash-cycle",
         type=float,
         default=2.2,
-        help="Длина цикла штрих-пунктира как множитель шага (по умолчанию: 2.2).",
+        help=t("Dash cycle length as multiplier of step (default: 2.2).", "Длина цикла штрих-пунктира как множитель шага (по умолчанию: 2.2)."),
     )
     g_plt.add_argument(
         "--solid-threshold",
         type=float,
         default=0.68,
-        help="Порог темноты (0..1), выше которого пунктир становится сплошным (по умолчанию: 0.68).",
+        help=t("Darkness threshold (0..1) where dashes merge into solid strokes (default: 0.68).", "Порог темноты (0..1), выше которого пунктир становится сплошным (по умолчанию: 0.68)."),
     )
     g_plt.add_argument(
         "--no-contours",
         action="store_true",
-        help="Отключить слой крупных контурных линий (layer-3-contours).",
+        help=t("Disable major contour rim layer (layer-3-contours).", "Отключить слой крупных контуров (layer-3-contours)."),
     )
     g_plt.add_argument(
         "--contour-percentile",
         type=float,
         default=95.0,
-        help="Перцентиль градиента для отбора крупных контуров, 50..99.5 (по умолчанию: 95).",
+        help=t("Gradient percentile for major contour extraction, 50..99.5 (default: 95).", "Перцентиль градиента для отбора крупных контуров, 50..99.5 (по умолчанию: 95)."),
     )
     g_plt.add_argument(
         "--no-shadow-fill",
         action="store_true",
-        help="Отключить плотную штриховку и перекрёстные акценты в глубоких тенях.",
+        help=t("Disable tight shadow fill and deep cross-hatch accents.", "Отключить плотную штриховку и перекрёстные акценты в глубоких тенях."),
     )
     g_plt.add_argument(
         "--no-sort",
         action="store_true",
-        help="Отключить сортировку линий по ближайшему соседу (быстрее на огромных файлах).",
+        help=t("Disable nearest-neighbor stroke ordering.", "Отключить сортировку линий по ближайшему соседу."),
     )
     g_plt.add_argument(
         "--max-steps",
         type=int,
         default=None,
-        help="Макс. число шагов интегрирования в одну сторону (по умолчанию: авто от диагонали кадра).",
+        help=t("Max streamline integration steps per direction (default: auto from diagonal).", "Макс. шагов интегрирования в одну сторону (по умолчанию: авто от диагонали)."),
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.resolved_lang = lang
+    return args
 
 
 def resolve_style_defaults(args: argparse.Namespace) -> None:
@@ -1512,6 +1671,7 @@ def build_contour_ribbons(
     min_length: float,
     simplify_tol: float,
     scale: float,
+    geoms_out: Optional[List[RibbonGeom]] = None,
 ) -> List[str]:
     h, w = depth.shape
     d_smooth = gaussian_filter(depth, sigma=max(0.5, depth_sigma))
@@ -1584,9 +1744,12 @@ def build_contour_ribbons(
                 local_step = min(step_px * 2.3, step_px / max(0.38, g_mag))
                 widths.append(_compute_local_ribbon_width(tone, local_step, min_r, max_r))
 
-            d_attr = widths_to_ribbon_d(clean, widths, is_closed, scale, simplify_tol)
-            if d_attr:
-                paths.append(d_attr)
+            if geoms_out is not None:
+                geoms_out.append((clean, widths, is_closed))
+            else:
+                d_attr = widths_to_ribbon_d(clean, widths, is_closed, scale, simplify_tol)
+                if d_attr:
+                    paths.append(d_attr)
     return paths
 
 
@@ -1607,6 +1770,7 @@ def build_spiral_ribbons(
     min_length: float,
     simplify_tol: float,
     scale: float,
+    geoms_out: Optional[List[RibbonGeom]] = None,
 ) -> List[str]:
     h, w = depth.shape
     cx, cy = center
@@ -1723,9 +1887,12 @@ def build_spiral_ribbons(
             )
             for (x, y), local_step in zip(clean, clean_gaps)
         ]
-        d_attr = widths_to_ribbon_d(clean, widths, False, scale, simplify_tol)
-        if d_attr:
-            paths.append(d_attr)
+        if geoms_out is not None:
+            geoms_out.append((clean, widths, False))
+        else:
+            d_attr = widths_to_ribbon_d(clean, widths, False, scale, simplify_tol)
+            if d_attr:
+                paths.append(d_attr)
     return paths
 
 
@@ -1746,11 +1913,13 @@ def engraving_line_to_ribbons(
     sample_step: float,
     scale: float,
     simplify_tol: float,
+    break_angle_deg: float = 0.0,
+    geoms_out: Optional[List[RibbonGeom]] = None,
 ) -> List[str]:
     """
-    Разбивает линию тока на ленты переменной толщины.
-    Если задан hairline_w > 0 (для первого слоя), светлая кожа сохраняет тонкие
-    волосяные штрихи и уходит в ноль только на самых ярких зеркальных бликах.
+    Splits a streamline into variable-width ribbons.
+    Lines remain continuous by default; passing break_angle_deg > 0 splits
+    only sharp hairpin bends exceeding that angle over a short arc window.
     """
     pts = resample_polyline(line, closed=False, step=sample_step)
     if len(pts) < 2:
@@ -1769,12 +1938,14 @@ def engraving_line_to_ribbons(
 
     out_paths: List[str] = []
     n = len(pts)
+    break_mask = [False] * n
 
-    # Точечный разрыв только на самых резких изгибах (устраняет размазанные веера без белых «дыр» на кадре)
-    if sample_step > 0.0 and n >= 6:
+    # Optional sharp-bend break (disabled when break_angle_deg <= 0)
+    if break_angle_deg > 0.0 and sample_step > 0.0 and n >= 6:
+        eff_angle = max(5.0, min(120.0, break_angle_deg))
         win_px = max(4.5, min(8.5, sample_step * 6.0))
         half_w = max(2, int(round(0.5 * win_px / max(0.35, sample_step))))
-        cos_bend = math.cos(math.radians(30.0))
+        cos_bend = math.cos(math.radians(eff_angle))
         dirs: List[Tuple[float, float]] = []
         for idx in range(n - 1):
             dx = pts[idx + 1][0] - pts[idx][0]
@@ -1782,14 +1953,11 @@ def engraving_line_to_ribbons(
             ln = math.hypot(dx, dy)
             dirs.append((dx / ln, dy / ln) if ln > 1e-6 else (1.0, 0.0))
         if len(dirs) > 2 * half_w:
-            break_mask = [False] * n
             for idx in range(half_w, len(dirs) - half_w):
                 d1 = dirs[idx - half_w]
                 d2 = dirs[idx + half_w]
                 if d1[0] * d2[0] + d1[1] * d2[1] < cos_bend:
                     break_mask[idx] = True
-                    if idx + 1 < n:
-                        break_mask[idx + 1] = True
             for idx in range(n):
                 if break_mask[idx]:
                     widths[idx] = 0.0
@@ -1807,10 +1975,15 @@ def engraving_line_to_ribbons(
         sub_pts = pts[s_idx:e_idx]
         sub_w = list(widths[s_idx:e_idx])
         if len(sub_pts) >= 3:
-            taper_len = min(4, len(sub_w) // 2)
-            for k in range(taper_len):
-                factor = math.sin((k + 0.15) / float(taper_len + 0.5) * (math.pi * 0.5))
+            at_start_break = break_mask[s_idx]
+            at_end_break = break_mask[e_idx - 1]
+            start_taper = min(2 if at_start_break else 4, len(sub_w) // 2)
+            end_taper = min(2 if at_end_break else 4, len(sub_w) // 2)
+            for k in range(start_taper):
+                factor = math.sin((k + 0.15) / float(start_taper + 0.5) * (math.pi * 0.5))
                 sub_w[k] *= factor
+            for k in range(end_taper):
+                factor = math.sin((k + 0.15) / float(end_taper + 0.5) * (math.pi * 0.5))
                 sub_w[-(k + 1)] *= factor
             if s_idx > 0 or not (
                 sub_pts[0][0] <= 1.2
@@ -1826,9 +1999,12 @@ def engraving_line_to_ribbons(
                 or sub_pts[-1][1] >= img_h - 2.2
             ):
                 sub_w[-1] = 0.0
-            d_attr = widths_to_ribbon_d(sub_pts, sub_w, False, scale, simplify_tol)
-            if d_attr:
-                out_paths.append(d_attr)
+            if geoms_out is not None:
+                geoms_out.append((sub_pts, sub_w, False))
+            else:
+                d_attr = widths_to_ribbon_d(sub_pts, sub_w, False, scale, simplify_tol)
+                if d_attr:
+                    out_paths.append(d_attr)
         i = j + 1
     return out_paths
 
@@ -1853,6 +2029,8 @@ def build_engraving_ribbons(
     simplify_tol: float,
     scale: float,
     rng: random.Random,
+    break_angle_deg: float = 0.0,
+    geoms_by_layer: Optional[List[Tuple[str, List[RibbonGeom]]]] = None,
 ) -> List[Tuple[str, List[str]]]:
     h, w = lum.shape
     eff_flow = max(8.0, flow_sigma)
@@ -1861,7 +2039,6 @@ def build_engraving_ribbons(
     theta_depth, _, _, _, _ = compute_depth_contour_field(
         depth, depth_sigma=eff_depth, smooth_sigma=max(12.0, eff_flow * 1.15)
     )
-    # Макро-сглаживание итогового поля; в зонах конфликта направлений плавно опираемся на глубину без пустых дыр
     macro_smooth = max(10.0, min(42.0, eff_flow * 0.9))
     theta_1, field_strength = blend_orientation_fields_with_strength(
         theta_depth,
@@ -1885,7 +2062,6 @@ def build_engraving_ribbons(
     min_vis_w = max(0.06, step_px * 0.018)
     dark_data = darkness.tolist()
 
-    # Первый слой использует мягкую волосяную основу в светах; второй — строгий порог только в тенях
     specs: List[Tuple[str, np.ndarray, float, float, float, Optional[List[List[float]]]]] = [
         ("layer-1-primary", theta_1, primary_threshold, 1.0, hairline_w, None),
         ("layer-2-secondary", theta_2, cross_threshold, 1.05, 0.0, dark_data),
@@ -1915,7 +2091,6 @@ def build_engraving_ribbons(
             max_steps=max_steps,
             rng=rng,
         )
-        # Дозаполняем возможные редкие пустоты короткими штрихами в первом слое для ровной частоты
         if mask_src is None:
             gap_lines = trace_uniform_streamlines(
                 theta=field,
@@ -1933,6 +2108,7 @@ def build_engraving_ribbons(
             )
             raw_lines.extend(gap_lines)
         ribbons: List[str] = []
+        layer_geoms: Optional[List[RibbonGeom]] = [] if geoms_by_layer is not None else None
         for ln in raw_lines:
             ribbons.extend(
                 engraving_line_to_ribbons(
@@ -1948,9 +2124,14 @@ def build_engraving_ribbons(
                     sample_step=sample_step,
                     scale=scale,
                     simplify_tol=simplify_tol,
+                    break_angle_deg=break_angle_deg,
+                    geoms_out=layer_geoms,
                 )
             )
-        print(f"      {layer_id}: {len(ribbons)} штрихов")
+        count_val = len(layer_geoms) if layer_geoms is not None else len(ribbons)
+        print(f"      {layer_id}: {count_val}")
+        if geoms_by_layer is not None and layer_geoms is not None:
+            geoms_by_layer.append((layer_id, layer_geoms))
         layers_out.append((layer_id, ribbons))
 
     return layers_out
@@ -2372,23 +2553,422 @@ def write_plotter_svg(
     return total_paths, total_points
 
 
+# ---------------------------------------------------------------------------
+# Color engine: colored pencil & alcohol marker with palette quantization
+# ---------------------------------------------------------------------------
+
+def prepare_color_array(image: Image.Image, saturation: float) -> np.ndarray:
+    rgb = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
+    if abs(saturation - 1.0) > 1e-3:
+        luma = (0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2])[:, :, None]
+        rgb = np.clip(luma + saturation * (rgb - luma), 0.0, 1.0)
+    return rgb.astype(np.float32)
+
+
+def quantize_palette_kmeans(rgb: np.ndarray, k: int, seed: int) -> Optional[np.ndarray]:
+    if k <= 0:
+        return None
+    k = max(2, min(64, int(k)))
+    flat = rgb.reshape(-1, 3)
+    n_total = flat.shape[0]
+    if n_total == 0:
+        return None
+    max_samples = 8000
+    stride = max(1, n_total // max_samples)
+    pts = flat[::stride]
+    if pts.shape[0] <= k:
+        centers = pts.copy()
+    else:
+        rng = np.random.default_rng(seed)
+        centers = np.empty((k, 3), dtype=np.float32)
+        first = int(rng.integers(0, pts.shape[0]))
+        centers[0] = pts[first]
+        d2 = np.sum((pts - centers[0]) ** 2, axis=1)
+        for ci in range(1, k):
+            s = float(np.sum(d2))
+            if s <= 1e-12:
+                idx = int(rng.integers(0, pts.shape[0]))
+            else:
+                probs = d2 / s
+                idx = int(rng.choice(pts.shape[0], p=probs))
+            centers[ci] = pts[idx]
+            new_d2 = np.sum((pts - centers[ci]) ** 2, axis=1)
+            d2 = np.minimum(d2, new_d2)
+        for _ in range(12):
+            dists = np.sum((pts[:, None, :] - centers[None, :, :]) ** 2, axis=2)
+            labels = np.argmin(dists, axis=1)
+            for ci in range(k):
+                mask = labels == ci
+                if np.any(mask):
+                    centers[ci] = np.mean(pts[mask], axis=0)
+    # Sort light -> dark so alcohol markers & colored pencils layer naturally
+    luma = 0.2126 * centers[:, 0] + 0.7152 * centers[:, 1] + 0.0722 * centers[:, 2]
+    order = np.argsort(-luma)
+    return centers[order].astype(np.float32)
+
+
+def _rgb_to_hex(r: float, g: float, b: float) -> str:
+    ri = max(0, min(255, int(round(r * 255.0))))
+    gi = max(0, min(255, int(round(g * 255.0))))
+    bi = max(0, min(255, int(round(b * 255.0))))
+    return f"#{ri:02x}{gi:02x}{bi:02x}"
+
+
+def _snap_rgb_hex(
+    rgb_val: Tuple[float, float, float],
+    palette: Optional[np.ndarray],
+) -> Tuple[str, float]:
+    r, g, b = rgb_val
+    if palette is not None and palette.shape[0] > 0:
+        best_i = 0
+        best_d2 = 1e9
+        for i in range(palette.shape[0]):
+            pr, pg, pb = float(palette[i, 0]), float(palette[i, 1]), float(palette[i, 2])
+            d2 = (r - pr) ** 2 + (g - pg) ** 2 + (b - pb) ** 2
+            if d2 < best_d2:
+                best_d2 = d2
+                best_i = i
+        cr, cg, cb = float(palette[best_i, 0]), float(palette[best_i, 1]), float(palette[best_i, 2])
+    else:
+        # 5-bit per channel bucketing for compact continuous-color SVG grouping
+        cr = round(r * 31.0) / 31.0
+        cg = round(g * 31.0) / 31.0
+        cb = round(b * 31.0) / 31.0
+    luma = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb
+    return _rgb_to_hex(cr, cg, cb), luma
+
+
+def _split_indices_by_color(
+    pts: Polyline,
+    r_data: List[List[float]],
+    g_data: List[List[float]],
+    b_data: List[List[float]],
+    img_w: int,
+    img_h: int,
+    split_delta: float,
+) -> List[Tuple[int, int, Tuple[float, float, float]]]:
+    n = len(pts)
+    if n < 2:
+        return []
+    thr2 = split_delta * split_delta
+    out: List[Tuple[int, int, Tuple[float, float, float]]] = []
+    start = 0
+    r0 = sample_bilinear_list(r_data, img_w, img_h, pts[0][0], pts[0][1])
+    g0 = sample_bilinear_list(g_data, img_w, img_h, pts[0][0], pts[0][1])
+    b0 = sample_bilinear_list(b_data, img_w, img_h, pts[0][0], pts[0][1])
+    sr, sg, sb = r0, g0, b0
+    cnt = 1
+
+    for i in range(1, n):
+        x, y = pts[i]
+        rc = sample_bilinear_list(r_data, img_w, img_h, x, y)
+        gc = sample_bilinear_list(g_data, img_w, img_h, x, y)
+        bc = sample_bilinear_list(b_data, img_w, img_h, x, y)
+        d2 = (rc - r0) ** 2 + (gc - g0) ** 2 + (bc - b0) ** 2
+        if d2 > thr2 and i - start >= 1:
+            out.append((start, i + 1, (sr / cnt, sg / cnt, sb / cnt)))
+            start = i
+            r0, g0, b0 = rc, gc, bc
+            sr, sg, sb = rc, gc, bc
+            cnt = 1
+        else:
+            sr += rc
+            sg += gc
+            sb += bc
+            cnt += 1
+    if n - start >= 2:
+        out.append((start, n, (sr / cnt, sg / cnt, sb / cnt)))
+    return out
+
+
+def build_ink_accent_strokes(
+    lum: np.ndarray,
+    darkness: np.ndarray,
+    step_px: float,
+    max_steps: int,
+    simplify_tol: float,
+    rng: random.Random,
+) -> List[Polyline]:
+    h, w = lum.shape
+    theta_etf, _, _, _, _ = compute_structure_tensor_flow(lum, flow_sigma=2.4, grad_sigma=1.0)
+    sp = max(2.2, step_px * 0.72)
+    grid = SpatialHash(w, h, sp)
+    raw = trace_uniform_streamlines(
+        theta=theta_etf,
+        spacing=sp,
+        grid=grid,
+        seed_points=None,
+        mask_data=darkness.tolist(),
+        mask_threshold=0.78,
+        seed_ratio=0.84,
+        test_ratio=0.58,
+        step_size=max(0.7, min(1.5, step_px * 0.25)),
+        min_length=max(2.6, step_px * 0.8),
+        max_steps=max(45, int(round(max_steps * 0.4))),
+        rng=rng,
+    )
+    return [rdp_simplify(ln, simplify_tol) for ln in raw]
+
+
+def colorize_ribbons_to_layers(
+    geom_groups: Sequence[Tuple[str, Sequence[RibbonGeom]]],
+    rgb: np.ndarray,
+    palette: Optional[np.ndarray],
+    color_mode: str,
+    step_px: float,
+    split_delta: float,
+    marker_width_mult: float,
+    scale: float,
+    simplify_tol: float,
+    seed: int,
+) -> List[Tuple[str, float, List[str]]]:
+    h, w, _ = rgb.shape
+    r_data = rgb[:, :, 0].tolist()
+    g_data = rgb[:, :, 1].tolist()
+    b_data = rgb[:, :, 2].tolist()
+    rng = random.Random(seed + 137)
+    is_marker = color_mode == "marker"
+    buckets: Dict[str, List[str]] = {}
+    luma_map: Dict[str, float] = {}
+
+    for _, geoms in geom_groups:
+        for pts, widths, is_closed in geoms:
+            if len(pts) < 2:
+                continue
+            work_pts = list(pts) + [pts[0]] if is_closed else list(pts)
+            work_w = list(widths) + [widths[0]] if is_closed else list(widths)
+            spans = _split_indices_by_color(work_pts, r_data, g_data, b_data, w, h, split_delta)
+            for s_idx, e_idx, avg_rgb in spans:
+                seg_pts = work_pts[s_idx:e_idx]
+                if len(seg_pts) < 2:
+                    continue
+                seg_w = work_w[s_idx:e_idx]
+                if is_marker:
+                    adj_w = [
+                        (0.82 * wv + 0.18 * step_px * 0.75) * marker_width_mult
+                        for wv in seg_w
+                    ]
+                else:
+                    # Slight deterministic graphite grain for colored pencil strokes
+                    adj_w = [
+                        max(0.18, wv * 0.94 * (0.93 + 0.14 * rng.random()))
+                        for wv in seg_w
+                    ]
+                    if len(adj_w) >= 4:
+                        adj_w[0] *= 0.45
+                        adj_w[-1] *= 0.45
+                d_attr = widths_to_ribbon_d(seg_pts, adj_w, False, scale, simplify_tol)
+                if not d_attr:
+                    continue
+                hex_c, luma = _snap_rgb_hex(avg_rgb, palette)
+                buckets.setdefault(hex_c, []).append(d_attr)
+                luma_map[hex_c] = luma
+
+    ordered = sorted(buckets.keys(), key=lambda c: luma_map[c], reverse=True)
+    return [(hex_c, luma_map[hex_c], buckets[hex_c]) for hex_c in ordered]
+
+
+def colorize_strokes_to_layers(
+    stroke_layers: Sequence[Tuple[str, Sequence[Polyline]]],
+    rgb: np.ndarray,
+    palette: Optional[np.ndarray],
+    split_delta: float,
+    simplify_tol: float,
+) -> List[Tuple[str, float, List[Polyline]]]:
+    h, w, _ = rgb.shape
+    r_data = rgb[:, :, 0].tolist()
+    g_data = rgb[:, :, 1].tolist()
+    b_data = rgb[:, :, 2].tolist()
+    buckets: Dict[str, List[Polyline]] = {}
+    luma_map: Dict[str, float] = {}
+
+    for layer_id, lines in stroke_layers:
+        if layer_id == "layer-3-contours":
+            continue
+        for ln in lines:
+            if len(ln) < 2:
+                continue
+            spans = _split_indices_by_color(ln, r_data, g_data, b_data, w, h, split_delta)
+            for s_idx, e_idx, avg_rgb in spans:
+                seg = ln[s_idx:e_idx]
+                if len(seg) < 2:
+                    continue
+                simp = rdp_simplify(seg, simplify_tol)
+                if len(simp) < 2:
+                    continue
+                hex_c, luma = _snap_rgb_hex(avg_rgb, palette)
+                buckets.setdefault(hex_c, []).append(simp)
+                luma_map[hex_c] = luma
+
+    ordered = sorted(buckets.keys(), key=lambda c: luma_map[c], reverse=True)
+    return [(hex_c, luma_map[hex_c], buckets[hex_c]) for hex_c in ordered]
+
+
+def write_color_ribbon_svg(
+    output_path: Path,
+    color_layers: Sequence[Tuple[str, float, Sequence[str]]],
+    img_w: int,
+    img_h: int,
+    width_mm: Optional[float],
+    brush_opacity: float,
+    bg_color: str,
+    transparent_bg: bool,
+    ink_accents: Optional[Sequence[Polyline]] = None,
+    ink_width_px: float = 0.75,
+) -> int:
+    w_attr, h_attr, scale, h_view = _svg_header_dims(img_w, img_h, width_mm)
+    w_view = img_w * scale
+    total = 0
+    out: List[str] = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" '
+            f'width="{w_attr}" height="{h_attr}" '
+            f'viewBox="0 0 {w_view:.2f} {h_view:.2f}">'
+        ),
+        "  <defs>",
+        f'    <clipPath id="frame"><rect x="0" y="0" width="{w_view:.2f}" height="{h_view:.2f}"/></clipPath>',
+        "  </defs>",
+    ]
+    if not transparent_bg:
+        out.append(
+            f'  <rect x="0" y="0" width="{w_view:.2f}" height="{h_view:.2f}" fill={quoteattr(bg_color)}/>'
+        )
+    out.append('  <g clip-path="url(#frame)" fill-rule="evenodd" stroke="none">')
+    for idx, (hex_c, _, paths) in enumerate(color_layers, start=1):
+        if not paths:
+            continue
+        lid = f"color-{idx:02d}-{hex_c[1:]}"
+        out.append(f'    <g id="{lid}" fill="{hex_c}" fill-opacity="{brush_opacity:.2f}">')
+        for d_attr in paths:
+            out.append(f'      <path d="{d_attr}"/>')
+            total += 1
+        out.append("    </g>")
+    if ink_accents:
+        sw = ink_width_px * scale
+        out.append(
+            f'    <g id="layer-ink-accent" fill="none" stroke="#1c1715" '
+            f'stroke-opacity="0.72" stroke-width="{sw:.3f}" '
+            f'stroke-linecap="round" stroke-linejoin="round">'
+        )
+        for poly in ink_accents:
+            if len(poly) < 2:
+                continue
+            coords = [f"{px * scale:.2f} {py * scale:.2f}" for px, py in poly]
+            out.append(f'      <path d="M {" L ".join(coords)}"/>')
+            total += 1
+        out.append("    </g>")
+    out.append("  </g>")
+    out.append("</svg>")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return total
+
+
+def write_color_stroke_svg(
+    output_path: Path,
+    color_layers: Sequence[Tuple[str, float, Sequence[Polyline]]],
+    img_w: int,
+    img_h: int,
+    width_mm: Optional[float],
+    stroke_w_px: float,
+    brush_opacity: float,
+    bg_color: str,
+    transparent_bg: bool,
+    ink_accents: Optional[Sequence[Polyline]] = None,
+    ink_width_px: float = 0.75,
+) -> Tuple[int, int]:
+    w_attr, h_attr, scale, h_view = _svg_header_dims(img_w, img_h, width_mm)
+    w_view = img_w * scale
+    stroke_w = stroke_w_px * scale
+    total_paths = 0
+    total_points = 0
+    out: List[str] = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" '
+            f'width="{w_attr}" height="{h_attr}" '
+            f'viewBox="0 0 {w_view:.2f} {h_view:.2f}">'
+        ),
+        "  <defs>",
+        f'    <clipPath id="frame"><rect x="0" y="0" width="{w_view:.2f}" height="{h_view:.2f}"/></clipPath>',
+        "  </defs>",
+    ]
+    if not transparent_bg:
+        out.append(
+            f'  <rect x="0" y="0" width="{w_view:.2f}" height="{h_view:.2f}" fill={quoteattr(bg_color)}/>'
+        )
+    out.append(
+        f'  <g clip-path="url(#frame)" fill="none" stroke-width="{stroke_w:.3f}" '
+        f'stroke-linecap="round" stroke-linejoin="round">'
+    )
+    for idx, (hex_c, _, polylines) in enumerate(color_layers, start=1):
+        if not polylines:
+            continue
+        lid = f"color-{idx:02d}-{hex_c[1:]}"
+        out.append(f'    <g id="{lid}" stroke="{hex_c}" stroke-opacity="{brush_opacity:.2f}">')
+        for poly in polylines:
+            if len(poly) < 2:
+                continue
+            coords = [f"{px * scale:.2f} {py * scale:.2f}" for px, py in poly]
+            out.append(f'      <path d="M {" L ".join(coords)}"/>')
+            total_paths += 1
+            total_points += len(poly)
+        out.append("    </g>")
+    if ink_accents:
+        sw_ink = ink_width_px * scale
+        out.append(
+            f'    <g id="layer-ink-accent" stroke="#1c1715" stroke-opacity="0.72" '
+            f'stroke-width="{sw_ink:.3f}">'
+        )
+        for poly in ink_accents:
+            if len(poly) < 2:
+                continue
+            coords = [f"{px * scale:.2f} {py * scale:.2f}" for px, py in poly]
+            out.append(f'      <path d="M {" L ".join(coords)}"/>')
+            total_paths += 1
+            total_points += len(poly)
+        out.append("    </g>")
+    out.append("  </g>")
+    out.append("</svg>")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return total_paths, total_points
+
+
+def _resolve_color_defaults(args: argparse.Namespace) -> Tuple[int, float, float, float]:
+    is_marker = args.color_mode == "marker"
+    palette_size = args.palette_size if args.palette_size is not None else (18 if is_marker else 24)
+    split_delta = args.color_split_delta if args.color_split_delta is not None else (0.13 if is_marker else 0.16)
+    opacity = args.brush_opacity if args.brush_opacity is not None else (0.78 if is_marker else 0.68)
+    sat = args.color_saturation if args.color_saturation is not None else (1.14 if is_marker else 1.08)
+    opacity = max(0.1, min(1.0, float(opacity)))
+    split_delta = max(0.03, min(0.8, float(split_delta)))
+    sat = max(0.5, min(2.0, float(sat)))
+    return int(palette_size), split_delta, opacity, sat
+
+
 def main() -> None:
     args = parse_args()
+    lang = getattr(args, "resolved_lang", "en")
+
+    def t(en_s: str, ru_s: str) -> str:
+        return _tr(lang, en_s, ru_s)
+
     resolve_style_defaults(args)
 
     input_path = Path(args.input)
     output_path = Path(args.output)
     if not input_path.is_file():
-        print(f"Ошибка: файл '{input_path}' не найден.", file=sys.stderr)
+        print(t(f"Error: file '{input_path}' not found.", f"Ошибка: файл '{input_path}' не найден."), file=sys.stderr)
         sys.exit(1)
 
     image = load_image_resized(str(input_path), args.max_size)
     w, h = image.size
     _, _, scale, _ = _svg_header_dims(w, h, args.width_mm)
 
-    # Шаг 1. Получаем карту глубины
     if args.depth_map:
-        print(f"[1/4] Загрузка готовой карты глубины '{args.depth_map}'...")
+        print(t(f"[1/4] Loading cached depth map '{args.depth_map}'...", f"[1/4] Загрузка готовой карты глубины '{args.depth_map}'..."))
         raw_depth = load_depth_map(args.depth_map, (w, h))
     else:
         raw_depth = estimate_depth(image, args.model, args.device)
@@ -2397,7 +2977,6 @@ def main() -> None:
     lum = compute_luminance(image)
     step_px = resolve_step_value(args, lum, depth)
 
-    # Масштабируем сглаживание поля под размер изображения (особенно важно для engraving)
     min_dim = float(min(w, h))
     if args.depth_sigma is None:
         args.depth_sigma = max(12.0, min_dim * 0.020)
@@ -2412,7 +2991,12 @@ def main() -> None:
             est_step_size = max(0.8, min(1.8, step_px * 0.25))
             args.max_steps = max(220, int(math.ceil(0.55 * diag / est_step_size)))
 
-    print(f"Режим: {args.style} | Шаг: {step_px:.1f} px | Размер: {w}x{h} px")
+    print(
+        t(
+            f"Style: {args.style} | Color: {args.color_mode} | Step: {step_px:.1f} px | Size: {w}x{h} px",
+            f"Режим: {args.style} | Цвет: {args.color_mode} | Шаг: {step_px:.1f} px | Размер: {w}x{h} px",
+        )
+    )
 
     depth_smooth = gaussian_filter(depth, sigma=max(0.5, args.depth_sigma))
     depth_edge = compute_depth_edge(depth_smooth)
@@ -2427,15 +3011,28 @@ def main() -> None:
         tone_corridor=(args.style in ("contour", "spiral")),
     )
     rng = random.Random(args.seed)
+    use_color = args.color_mode in ("pencil", "marker")
+    palette: Optional[np.ndarray] = None
+    rgb_arr: Optional[np.ndarray] = None
+    palette_size, split_delta, brush_opacity, color_sat = _resolve_color_defaults(args)
+    if use_color:
+        rgb_arr = prepare_color_array(image, color_sat)
+        if palette_size > 0:
+            palette = quantize_palette_kmeans(rgb_arr, palette_size, args.seed)
+            print(t(f"      Quantized palette: {palette.shape[0]} colors", f"      Квантованная палитра: {palette.shape[0]} цветов"))
+
+    ink_accents: Optional[List[Polyline]] = None
+    ink_w_px = max(0.55, min(1.6, step_px * 0.20))
 
     if args.style in ("contour", "spiral"):
         center = detect_focal_center(depth, args.center)
-        print(f"[2/4] Подготовка поля и фокуса ({center[0]:.1f}, {center[1]:.1f})...")
+        print(t(f"[2/4] Preparing field & focal center ({center[0]:.1f}, {center[1]:.1f})...", f"[2/4] Подготовка поля и фокуса ({center[0]:.1f}, {center[1]:.1f})..."))
         if args.save_maps:
             save_debug_maps(output_path, depth, darkness)
 
+        geoms_buf: Optional[List[RibbonGeom]] = [] if use_color else None
         if args.style == "contour":
-            print("[3/4] Извлечение монотонных изолиний глубины и построение лент...")
+            print(t("[3/4] Extracting monotonic depth isolines...", "[3/4] Извлечение монотонных изолиний глубины..."))
             paths = build_contour_ribbons(
                 depth=depth,
                 darkness=darkness,
@@ -2448,10 +3045,11 @@ def main() -> None:
                 min_length=args.min_length,
                 simplify_tol=args.simplify_tol,
                 scale=scale,
+                geoms_out=geoms_buf,
             )
             layers = [("layer-contour", paths)]
         else:
-            print("[3/4] Построение спирали с рельефной деформацией и лент...")
+            print(t("[3/4] Building depth-warped spiral ribbons...", "[3/4] Построение спирали с рельефной деформацией..."))
             paths = build_spiral_ribbons(
                 depth=depth,
                 darkness=darkness,
@@ -2465,23 +3063,47 @@ def main() -> None:
                 min_length=args.min_length,
                 simplify_tol=args.simplify_tol,
                 scale=scale,
+                geoms_out=geoms_buf,
             )
             layers = [("layer-spiral", paths)]
 
-        print(f"[4/4] Сохранение SVG в '{output_path}'...")
-        total = write_ribbon_svg(
-            output_path, layers, w, h, args.width_mm, args.stroke_color, args.bg_color, args.transparent_bg
-        )
+        print(t(f"[4/4] Saving SVG to '{output_path}'...", f"[4/4] Сохранение SVG в '{output_path}'..."))
+        if use_color and rgb_arr is not None and geoms_buf is not None:
+            color_layers = colorize_ribbons_to_layers(
+                [(args.style, geoms_buf)],
+                rgb_arr,
+                palette,
+                args.color_mode,
+                step_px,
+                split_delta,
+                args.marker_width_mult,
+                scale,
+                args.simplify_tol,
+                args.seed,
+            )
+            if not args.no_color_ink:
+                ink_accents = build_ink_accent_strokes(lum, darkness, step_px, args.max_steps, args.simplify_tol, rng)
+            total = write_color_ribbon_svg(
+                output_path, color_layers, w, h, args.width_mm, brush_opacity, args.bg_color, args.transparent_bg, ink_accents, ink_w_px
+            )
+        else:
+            total = write_ribbon_svg(
+                output_path, layers, w, h, args.width_mm, args.stroke_color, args.bg_color, args.transparent_bg
+            )
         size_kb = os.path.getsize(output_path) / 1024.0
-        print(f"Готово: {total} лент, {size_kb:.1f} КБ.")
+        print(t(f"Done: {total} ribbons, {size_kb:.1f} KB.", f"Готово: {total} лент, {size_kb:.1f} КБ."))
         return
 
     if args.style == "engraving":
-        print("[2/4] Расчет гибридного поля для двойной гравюрной штриховки...")
+        print(t("[2/4] Computing hybrid engraving flow field...", "[2/4] Расчет гибридного поля для гравюрной штриховки..."))
         if args.save_maps:
             save_debug_maps(output_path, depth, darkness)
 
-        print("[3/4] Построение двухслойных штрихов с мягкой прорисовкой светов...")
+        if args.break_angle > 0.0:
+            print(t(f"[3/4] Tracing cross-hatch ribbons (break angle: {args.break_angle:.1f} deg)...", f"[3/4] Построение штрихов (разрыв изгибов > {args.break_angle:.1f} град.)..."))
+        else:
+            print(t("[3/4] Tracing continuous cross-hatch ribbons...", "[3/4] Построение цельных двухслойных штрихов..."))
+        geoms_by_layer: Optional[List[Tuple[str, List[RibbonGeom]]]] = [] if use_color else None
         layers = build_engraving_ribbons(
             lum=lum,
             depth=depth,
@@ -2502,17 +3124,38 @@ def main() -> None:
             simplify_tol=args.simplify_tol,
             scale=scale,
             rng=rng,
+            break_angle_deg=args.break_angle,
+            geoms_by_layer=geoms_by_layer,
         )
-        print(f"[4/4] Сохранение SVG в '{output_path}'...")
-        total = write_ribbon_svg(
-            output_path, layers, w, h, args.width_mm, args.stroke_color, args.bg_color, args.transparent_bg
-        )
+        print(t(f"[4/4] Saving SVG to '{output_path}'...", f"[4/4] Сохранение SVG в '{output_path}'..."))
+        if use_color and rgb_arr is not None and geoms_by_layer is not None:
+            color_layers = colorize_ribbons_to_layers(
+                geoms_by_layer,
+                rgb_arr,
+                palette,
+                args.color_mode,
+                step_px,
+                split_delta,
+                args.marker_width_mult,
+                scale,
+                args.simplify_tol,
+                args.seed,
+            )
+            if not args.no_color_ink:
+                ink_accents = build_ink_accent_strokes(lum, darkness, step_px, args.max_steps, args.simplify_tol, rng)
+            total = write_color_ribbon_svg(
+                output_path, color_layers, w, h, args.width_mm, brush_opacity, args.bg_color, args.transparent_bg, ink_accents, ink_w_px
+            )
+        else:
+            total = write_ribbon_svg(
+                output_path, layers, w, h, args.width_mm, args.stroke_color, args.bg_color, args.transparent_bg
+            )
         size_kb = os.path.getsize(output_path) / 1024.0
-        print(f"Готово: {total} штрихов, {size_kb:.1f} КБ.")
+        print(t(f"Done: {total} strokes, {size_kb:.1f} KB.", f"Готово: {total} штрихов, {size_kb:.1f} КБ."))
         return
 
-    # Режим 4: plotter (ETF + штрих-пунктир + контуры)
-    print("[2/4] Построение поля направлений (ETF + глубина) и контуров...")
+    # Mode 4: plotter (ETF + dashes + shadow cross-hatch + major contours)
+    print(t("[2/4] Building ETF + depth orientation field & contours...", "[2/4] Построение поля направлений (ETF + глубина) и контуров..."))
     layers_p, nx, ny, nz = build_plotter_layers(
         lum=lum,
         depth=depth,
@@ -2534,21 +3177,45 @@ def main() -> None:
     if args.save_maps:
         save_debug_maps(output_path, depth, darkness, nx, ny, nz)
 
-    print(f"[4/4] Сохранение SVG в '{output_path}'...")
-    total_paths, total_points = write_plotter_svg(
-        output_path=output_path,
-        layers=layers_p,
-        img_w=w,
-        img_h=h,
-        width_mm=args.width_mm,
-        pen_width=args.pen_width,
-        pen_width_mm=args.pen_width_mm,
-        stroke_color=args.stroke_color,
-        bg_color=args.bg_color,
-        transparent_bg=args.transparent_bg,
-    )
+    print(t(f"[4/4] Saving SVG to '{output_path}'...", f"[4/4] Сохранение SVG в '{output_path}'..."))
+    if use_color and rgb_arr is not None:
+        color_strokes = colorize_strokes_to_layers(
+            layers_p, rgb_arr, palette, split_delta, args.simplify_tol
+        )
+        if args.color_mode == "marker":
+            brush_w_px = max(args.pen_width * 1.9, step_px * 0.78 * args.marker_width_mult)
+        else:
+            brush_w_px = max(0.85, args.pen_width * 1.05)
+        if not args.no_color_ink:
+            ink_accents = build_ink_accent_strokes(lum, darkness, step_px, args.max_steps, args.simplify_tol, rng)
+        total_paths, total_points = write_color_stroke_svg(
+            output_path=output_path,
+            color_layers=color_strokes,
+            img_w=w,
+            img_h=h,
+            width_mm=args.width_mm,
+            stroke_w_px=brush_w_px,
+            brush_opacity=brush_opacity,
+            bg_color=args.bg_color,
+            transparent_bg=args.transparent_bg,
+            ink_accents=ink_accents,
+            ink_width_px=ink_w_px,
+        )
+    else:
+        total_paths, total_points = write_plotter_svg(
+            output_path=output_path,
+            layers=layers_p,
+            img_w=w,
+            img_h=h,
+            width_mm=args.width_mm,
+            pen_width=args.pen_width,
+            pen_width_mm=args.pen_width_mm,
+            stroke_color=args.stroke_color,
+            bg_color=args.bg_color,
+            transparent_bg=args.transparent_bg,
+        )
     size_kb = os.path.getsize(output_path) / 1024.0
-    print(f"Готово: {total_paths} линий, {total_points} узлов, {size_kb:.1f} КБ.")
+    print(t(f"Done: {total_paths} lines, {total_points} nodes, {size_kb:.1f} KB.", f"Готово: {total_paths} линий, {total_points} узлов, {size_kb:.1f} КБ."))
 
 
 if __name__ == "__main__":

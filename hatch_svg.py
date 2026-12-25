@@ -45,7 +45,7 @@ from xml.sax.saxutils import quoteattr
 
 import numpy as np
 from PIL import Image
-from scipy.ndimage import convolve, gaussian_filter, gaussian_filter1d, map_coordinates
+from scipy.ndimage import convolve, gaussian_filter, gaussian_filter1d, map_coordinates, maximum_filter
 
 Point = Tuple[float, float]
 Polyline = List[Point]
@@ -114,6 +114,9 @@ Styles (--style):
              Continuous ribbons by default; optional --break-angle splits kinks.
   plotter    Fixed stroke width (<path stroke>), ETF dashed shading, tight shadow
              cross-hatching in eyes/lashes/brows, and selective major contours.
+  detailed   Procedural pen-and-ink etching: pure white highlights, adaptive
+             macro/fine spacing, edge-stopping boundaries, and dedicated
+             multi-scale Hessian ridge/valley curves (wrinkles, hair, grass, fur).
 
 Color modes (--color-mode):
   mono       Classic monochrome output (default).
@@ -138,6 +141,9 @@ Color modes (--color-mode):
              Цельные линии по умолчанию; опциональный --break-angle режет заломы.
   plotter    Фиксированная толщина линии (<path stroke>), ETF + штрих-пунктир,
              перекрёстные акценты в глубоких тенях и крупные контуры.
+  detailed   Процедурный рисунок пером: чистые света (бумага), адаптивный шаг,
+             стоп-границы и отдельные кривые по хребтам/бороздам (морщины,
+             пряди волос, травинки, шерсть) поверх штриховки.
 
 Цветовые режимы (--color-mode):
   mono       Классический монохромный SVG (по умолчанию).
@@ -205,6 +211,7 @@ Tip on --step (alias --spacing, in pixels at ~1024 px side):
 Подсказка по --step (алиас --spacing, в пикселях при стороне ~1024 px):
   • contour / spiral: 4.5–7.0 px
   • engraving:        2.0–3.5 px
+  • detailed:         2.5–3.8 px
   • plotter:          4.0–6.0 px
 """,
     )
@@ -223,7 +230,7 @@ Tip on --step (alias --spacing, in pixels at ~1024 px side):
         "--style",
         type=str,
         default="contour",
-        choices=["contour", "spiral", "engraving", "plotter"],
+        choices=["contour", "spiral", "engraving", "plotter", "detailed"],
         help=t("Generation style (default: contour).", "Режим генерации SVG (по умолчанию: contour)."),
     )
     g_io.add_argument(
@@ -566,6 +573,25 @@ Tip on --step (alias --spacing, in pixels at ~1024 px side):
         default=None,
         help=t("Max streamline integration steps per direction (default: auto from diagonal).", "Макс. шагов интегрирования в одну сторону (по умолчанию: авто от диагонали)."),
     )
+
+    g_det = parser.add_argument_group(t("detailed mode options (clean highlights, ridges & edge-stop)", "Режим detailed (чистые света, хребты и стоп-границы)"))
+    g_det.add_argument(
+        "--detail-highlight-cut",
+        type=float,
+        default=0.16,
+        help=t("Darkness cutoff (0..0.45) below which paper stays pure white (default: 0.16).", "Порог темноты (0..0.45), ниже которого бумага остаётся чистой (по умолчанию: 0.16)."),
+    )
+    g_det.add_argument(
+        "--detail-ridge-strength",
+        type=float,
+        default=1.0,
+        help=t("Threshold multiplier for Hessian ridge/valley curves; lower = more fine lines (default: 1.0).", "Множитель порога кривых по хребтам/бороздам; ниже = больше мелких линий (по умолчанию: 1.0)."),
+    )
+    g_det.add_argument(
+        "--no-light-ridges",
+        action="store_true",
+        help=t("Disable bright highlight hair/fur/grass strands drawn over dark shadows.", "Отключить светлые пряди/травинки поверх тёмных теней."),
+    )
     args = parser.parse_args()
     args.resolved_lang = lang
     return args
@@ -573,7 +599,7 @@ Tip on --step (alias --spacing, in pixels at ~1024 px side):
 
 def resolve_style_defaults(args: argparse.Namespace) -> None:
     st = args.style
-    if args.depth_sigma is None and st != "engraving":
+    if args.depth_sigma is None and st not in ("engraving", "detailed"):
         args.depth_sigma = 3.0 if st == "plotter" else 6.0
 
     if args.gamma is None:
@@ -581,6 +607,8 @@ def resolve_style_defaults(args: argparse.Namespace) -> None:
             args.gamma = 0.95
         elif st == "engraving":
             args.gamma = 0.92
+        elif st == "detailed":
+            args.gamma = 1.00
         else:
             args.gamma = 1.02
 
@@ -589,16 +617,28 @@ def resolve_style_defaults(args: argparse.Namespace) -> None:
             args.contrast = 1.00
         elif st == "plotter":
             args.contrast = 1.08
+        elif st == "detailed":
+            args.contrast = 1.06
         else:
             args.contrast = 1.04
 
     if args.edge_boost is None:
-        args.edge_boost = 0.0 if st in ("contour", "spiral") else 0.12
+        if st in ("contour", "spiral"):
+            args.edge_boost = 0.0
+        elif st == "detailed":
+            args.edge_boost = 0.14
+        else:
+            args.edge_boost = 0.12
 
     if args.max_width_ratio is None:
-        args.max_width_ratio = 0.76 if st == "engraving" else 0.81
+        if st == "engraving":
+            args.max_width_ratio = 0.76
+        elif st == "detailed":
+            args.max_width_ratio = 0.70
+        else:
+            args.max_width_ratio = 0.81
 
-    if args.flow_sigma is None and st != "engraving":
+    if args.flow_sigma is None and st not in ("engraving", "detailed"):
         args.flow_sigma = 3.0
 
 
@@ -612,6 +652,7 @@ def estimate_auto_step(lum: np.ndarray, depth: np.ndarray, style: str) -> Tuple[
     # Базовая частота линий под визуальный характер каждого стиля
     divisor = {
         "engraving": 340.0,  # ~3.0 px при 1024 px — тонкая резцовая гравюра
+        "detailed": 310.0,   # ~3.3 px при 1024 px — адаптивный шаг (плотнее на деталях)
         "contour": 185.0,    # ~5.5 px при 1024 px
         "spiral": 185.0,     # ~5.5 px при 1024 px
         "plotter": 205.0,    # ~5.0 px при 1024 px
@@ -1492,6 +1533,9 @@ def trace_uniform_streamlines(
     min_strength: float = 0.0,
     max_turn_deg: Optional[float] = None,
     turn_window_px: float = 5.5,
+    stop_data: Optional[List[List[float]]] = None,
+    stop_threshold: float = 1.0,
+    stop_after_steps: int = 2,
 ) -> List[Polyline]:
     h, w = theta.shape
     cos_t = np.cos(2.0 * theta).tolist()
@@ -1508,6 +1552,7 @@ def trace_uniform_streamlines(
     cos_max_turn = math.cos(math.radians(max_turn_deg)) if max_turn_deg is not None else -2.0
     turn_win_steps = max(2, int(round(turn_window_px / max(0.3, step_size))))
     use_strength = strength_data is not None and min_strength > 0.0
+    use_stop = stop_data is not None
     lines: List[Polyline] = []
 
     def integrate(
@@ -1538,6 +1583,8 @@ def trace_uniform_streamlines(
             if nx < 0.25 or nx > w - 1.25 or ny < 0.25 or ny > h - 1.25:
                 break
             if mask_data is not None and mask_data[int(ny)][int(nx)] < mask_threshold:
+                break
+            if use_stop and len(pts) >= stop_after_steps and stop_data[int(ny)][int(nx)] >= stop_threshold:  # type: ignore[index]
                 break
             if use_strength and sample_bilinear_list(strength_data, w, h, nx, ny) < min_strength:  # type: ignore[arg-type]
                 break
@@ -2429,6 +2476,514 @@ def build_engraving_ribbons(
 
 
 # ---------------------------------------------------------------------------
+# Mode 5: Detailed procedural etching (clean highlights, adaptive spacing,
+# edge-stopping boundaries & multi-scale Hessian ridge/valley curves)
+# ---------------------------------------------------------------------------
+
+def compute_hessian_ridges(
+    lum: np.ndarray,
+    sigmas: Sequence[float] = (1.0, 1.9, 3.2),
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Returns (valley_strength, valley_theta, ridge_strength, ridge_theta).
+    Valleys = dark troughs (wrinkles, lashes, dark hair strands, grass blades).
+    Ridges  = bright strands (light hair/fur/grass highlights over dark zones).
+    """
+    h, w = lum.shape
+    best_val = np.zeros((h, w), dtype=np.float32)
+    best_val_theta = np.zeros((h, w), dtype=np.float32)
+    best_rid = np.zeros((h, w), dtype=np.float32)
+    best_rid_theta = np.zeros((h, w), dtype=np.float32)
+
+    for s in sigmas:
+        s2 = float(s * s)
+        hxx = (gaussian_filter(lum, sigma=s, order=(0, 2)) * s2).astype(np.float32)
+        hyy = (gaussian_filter(lum, sigma=s, order=(2, 0)) * s2).astype(np.float32)
+        hxy = (gaussian_filter(lum, sigma=s, order=(1, 1)) * s2).astype(np.float32)
+
+        tr = hxx + hyy
+        diff = hxx - hyy
+        disc = np.sqrt(diff * diff + 4.0 * hxy * hxy)
+        eig_a = 0.5 * (tr + disc)
+        eig_b = 0.5 * (tr - disc)
+        use_a = np.abs(eig_a) >= np.abs(eig_b)
+        l1 = np.where(use_a, eig_a, eig_b)
+        l2 = np.where(use_a, eig_b, eig_a)
+
+        # Tangent along ridge/valley is perpendicular to max-curvature eigenvector
+        theta_tan = (0.5 * np.arctan2(2.0 * hxy, diff) + (math.pi * 0.5)).astype(np.float32)
+
+        val_s = np.maximum(0.0, l1 - 0.55 * np.abs(l2))
+        rid_s = np.maximum(0.0, -l1 - 0.55 * np.abs(l2))
+
+        mask_v = val_s > best_val
+        best_val = np.where(mask_v, val_s, best_val)
+        best_val_theta = np.where(mask_v, theta_tan, best_val_theta)
+
+        mask_r = rid_s > best_rid
+        best_rid = np.where(mask_r, rid_s, best_rid)
+        best_rid_theta = np.where(mask_r, theta_tan, best_rid_theta)
+
+    p_val = max(0.025, float(np.percentile(best_val, 98.5)))
+    p_rid = max(0.025, float(np.percentile(best_rid, 98.5)))
+    val_norm = np.clip(best_val / p_val, 0.0, 1.0).astype(np.float32)
+    rid_norm = np.clip(best_rid / p_rid, 0.0, 1.0).astype(np.float32)
+    return val_norm, best_val_theta, rid_norm, best_rid_theta
+
+
+def extract_ridge_seeds(
+    strength: np.ndarray,
+    threshold: float,
+    limit: int = 12000,
+    mask_data: Optional[np.ndarray] = None,
+    mask_threshold: float = 0.0,
+) -> List[Point]:
+    local_max = maximum_filter(strength, size=3)
+    cond = (strength >= threshold) & (strength >= local_max - 1e-6)
+    if mask_data is not None:
+        cond &= mask_data >= mask_threshold
+    ys, xs = np.nonzero(cond)
+    if ys.size == 0:
+        return []
+    vals = strength[ys, xs]
+    order = np.argsort(vals)[::-1]
+    if order.size > limit:
+        order = order[:limit]
+    return [(float(xs[i]), float(ys[i])) for i in order]
+
+
+def _ridge_line_to_ribbon(
+    line: Polyline,
+    strength_data: List[List[float]],
+    img_w: int,
+    img_h: int,
+    min_w: float,
+    max_w: float,
+    sample_step: float,
+    scale: float,
+    simplify_tol: float,
+    geoms_out: Optional[List[RibbonGeom]] = None,
+) -> Optional[str]:
+    pts = resample_polyline(line, closed=False, step=sample_step)
+    n = len(pts)
+    if n < 3:
+        return None
+    widths: List[float] = []
+    for x, y in pts:
+        st = sample_bilinear_list(strength_data, img_w, img_h, x, y)
+        widths.append(min_w + (max_w - min_w) * min(1.0, max(0.0, st)))
+    taper = min(4, n // 2)
+    for k in range(taper):
+        f = math.sin((k + 0.2) / float(taper + 0.6) * (math.pi * 0.5))
+        widths[k] *= f
+        widths[-(k + 1)] *= f
+    widths[0] = 0.0
+    widths[-1] = 0.0
+    if geoms_out is not None:
+        geoms_out.append((pts, widths, False))
+        return None
+    return widths_to_ribbon_d(pts, widths, False, scale, simplify_tol)
+
+
+def build_detailed_ribbons(
+    lum: np.ndarray,
+    depth: np.ndarray,
+    darkness: np.ndarray,
+    step_px: float,
+    depth_sigma: float,
+    flow_sigma: float,
+    cross_angle_deg: float,
+    highlight_cut: float,
+    ridge_strength_mult: float,
+    include_light_ridges: bool,
+    max_w_ratio: float,
+    gamma: float,
+    min_length: float,
+    max_steps: int,
+    simplify_tol: float,
+    scale: float,
+    geoms_by_layer: Optional[List[Tuple[str, List[RibbonGeom]]]] = None,
+    cache: Optional[DiskCache] = None,
+    depth_sig: str = "",
+    darkness_sig: str = "",
+    seed_val: int = 42,
+) -> List[Tuple[str, List[str]]]:
+    h, w = lum.shape
+    eff_depth = max(5.0, depth_sigma)
+    eff_flow = max(5.0, flow_sigma)
+    cross_rad = math.radians(max(20.0, min(72.0, cross_angle_deg)))
+    hl_cut = max(0.02, min(0.45, highlight_cut))
+    r_mult = max(0.35, min(2.2, ridge_strength_mult))
+
+    field_key = _cache_key(
+        "detailed_fields",
+        {
+            "depth": depth_sig,
+            "w": w,
+            "h": h,
+            "eff_depth": round(float(eff_depth), 4),
+            "eff_flow": round(float(eff_flow), 4),
+        },
+    )
+    cached_f = cache.load_npz(field_key) if cache is not None else None
+    if cached_f is not None and "theta_macro" in cached_f:
+        theta_macro = cached_f["theta_macro"]
+        theta_fine = cached_f["theta_fine"]
+        detail_energy = cached_f["detail_energy"]
+        barrier = cached_f["barrier"]
+        val_str = cached_f["val_str"]
+        val_theta = cached_f["val_theta"]
+        rid_str = cached_f["rid_str"]
+        rid_theta = cached_f["rid_theta"]
+        if cache is not None:
+            cache.log_hit("detailed fields & Hessian ridges", "поля и хребты Гессиана (detailed)")
+    else:
+        theta_etf_macro, _, _, _, _ = compute_structure_tensor_flow(
+            lum, flow_sigma=max(9.0, eff_flow * 1.45), grad_sigma=1.2
+        )
+        theta_etf_fine, coh_fine, ene_fine, fgx, fgy = compute_structure_tensor_flow(
+            lum, flow_sigma=max(2.6, eff_flow * 0.42), grad_sigma=0.9
+        )
+        theta_depth, _, _, _, _ = compute_depth_contour_field(
+            depth, depth_sigma=eff_depth, smooth_sigma=max(8.0, eff_flow * 1.1)
+        )
+        theta_macro, f_str = blend_orientation_fields_with_strength(
+            theta_depth, theta_etf_macro, np.full_like(lum, 0.58), smooth_sigma=max(6.0, eff_flow * 0.9)
+        )
+        low_c = np.clip((0.36 - f_str) / 0.36, 0.0, 1.0)
+        if float(np.max(low_c)) > 1e-3:
+            theta_macro = blend_orientation_fields(theta_macro, theta_depth, 1.0 - 0.8 * low_c, smooth_sigma=3.5)
+
+        w_fine = np.clip(ene_fine * 1.35, 0.0, 1.0) * (0.3 + 0.7 * coh_fine)
+        theta_fine = blend_orientation_fields(theta_macro, theta_etf_fine, w_fine, smooth_sigma=1.4)
+
+        edge_mag = np.hypot(fgx, fgy).astype(np.float32)
+        p94 = max(1e-5, float(np.percentile(edge_mag, 94.0)))
+        barrier = np.clip(edge_mag / p94, 0.0, 1.0).astype(np.float32)
+
+        dog = np.abs(gaussian_filter(lum, sigma=0.8) - gaussian_filter(lum, sigma=2.8)).astype(np.float32)
+        dog_p90 = max(1e-5, float(np.percentile(dog, 90.0)))
+        detail_energy = np.clip(
+            0.55 * (dog / dog_p90) + 0.45 * barrier, 0.0, 1.0
+        )
+        detail_energy = gaussian_filter(detail_energy, sigma=1.4).astype(np.float32)
+
+        val_str, val_theta, rid_str, rid_theta = compute_hessian_ridges(lum, sigmas=(1.0, 1.9, 3.2))
+        if cache is not None:
+            cache.save_npz(
+                field_key,
+                {
+                    "theta_macro": theta_macro.astype(np.float32),
+                    "theta_fine": theta_fine.astype(np.float32),
+                    "detail_energy": detail_energy,
+                    "barrier": barrier,
+                    "val_str": val_str,
+                    "val_theta": val_theta,
+                    "rid_str": rid_str,
+                    "rid_theta": rid_theta,
+                },
+            )
+
+    dark_data = darkness.tolist()
+    barrier_data = barrier.tolist()
+    val_data = val_str.tolist()
+    rid_data = rid_str.tolist()
+
+    # Pre-smoothed dark surroundings mask so bright knockout strands only appear over dark zones
+    bg_dark_mask = gaussian_filter(darkness, sigma=2.6).astype(np.float32)
+
+    step_size = max(0.7, min(2.0, step_px * 0.28))
+    sample_step = max(0.6, min(1.6, step_px * 0.22))
+    min_vis_w = max(0.06, step_px * 0.018)
+    max_w_base = step_px * max(0.22, min(0.88, max_w_ratio))
+
+    layers_out: List[Tuple[str, List[str]]] = []
+
+    def _get_or_trace_lines(
+        tag: str,
+        field: np.ndarray,
+        spacing: float,
+        mask_src: Optional[List[List[float]]],
+        mask_thr: float,
+        seed_pts: Optional[Sequence[Point]],
+        stop_src: Optional[List[List[float]]],
+        stop_thr: float,
+        min_len: float,
+        max_st: int,
+        seed_ratio: float,
+        test_ratio: float,
+        max_turn: Optional[float],
+        turn_win: float,
+        seed_off: int,
+        uses_darkness: bool,
+    ) -> List[Polyline]:
+        l_key = _cache_key(
+            "detailed_lines",
+            {
+                "field": field_key,
+                "tag": tag,
+                "sp": round(float(spacing), 4),
+                "mthr": round(float(mask_thr), 4) if mask_src is not None else None,
+                "dark": darkness_sig if uses_darkness else None,
+                "sthr": round(float(stop_thr), 4) if stop_src is not None else None,
+                "mlen": round(float(min_len), 4),
+                "mst": int(max_st),
+                "rmult": round(float(r_mult), 3) if seed_pts is not None else None,
+                "seed": int(seed_val),
+            },
+        )
+        cached_ln = cache.load_pkl(l_key) if cache is not None else None
+        if cached_ln is not None:
+            if cache is not None:
+                cache.log_hit(f"{tag} lines", f"линии {tag}")
+            return cached_ln
+        grid = SpatialHash(w, h, max(1.6, spacing))
+        res = trace_uniform_streamlines(
+            theta=field,
+            spacing=spacing,
+            grid=grid,
+            seed_points=seed_pts,
+            mask_data=mask_src,
+            mask_threshold=mask_thr,
+            seed_ratio=seed_ratio,
+            test_ratio=test_ratio,
+            step_size=max(0.6, min(step_size, spacing * 0.34)),
+            min_length=min_len,
+            max_steps=max_st,
+            rng=random.Random(seed_val + seed_off),
+            max_turn_deg=max_turn,
+            turn_window_px=turn_win,
+            stop_data=stop_src,
+            stop_threshold=stop_thr,
+            stop_after_steps=3,
+        )
+        if cache is not None:
+            cache.save_pkl(l_key, res)
+        return res
+
+    # 1) Macro form shading: airy sweeping arcs, clean pure white highlights, stops at strong boundaries
+    macro_sp = step_px * 1.15
+    macro_lines = _get_or_trace_lines(
+        tag="layer-1-form",
+        field=theta_macro,
+        spacing=macro_sp,
+        mask_src=dark_data,
+        mask_thr=max(0.02, hl_cut - 0.03),
+        seed_pts=None,
+        stop_src=barrier_data,
+        stop_thr=0.88,
+        min_len=max(min_length, step_px * 1.6),
+        max_st=max_steps,
+        seed_ratio=0.84,
+        test_ratio=0.58,
+        max_turn=46.0,
+        turn_win=max(6.0, step_px * 2.0),
+        seed_off=101,
+        uses_darkness=True,
+    )
+    ribbons_1: List[str] = []
+    geoms_1: Optional[List[RibbonGeom]] = [] if geoms_by_layer is not None else None
+    for ln in macro_lines:
+        ribbons_1.extend(
+            engraving_line_to_ribbons(
+                ln, dark_data, w, h, hl_cut, 0.0, max_w_base * 0.92,
+                gamma, min_vis_w, sample_step, scale, simplify_tol, 0.0, geoms_1
+            )
+        )
+    print(f"      layer-1-form: {len(geoms_1) if geoms_1 is not None else len(ribbons_1)}")
+    if geoms_by_layer is not None and geoms_1 is not None:
+        geoms_by_layer.append(("layer-1-form", geoms_1))
+    layers_out.append(("layer-1-form", ribbons_1))
+
+    # 2) Adaptive fine detail pass: tight strokes strictly inside textured/detailed zones
+    fine_mask = ((detail_energy >= 0.42) & (darkness >= hl_cut * 0.85)).astype(np.float32).tolist()
+    fine_sp = max(1.5, step_px * 0.58)
+    fine_lines = _get_or_trace_lines(
+        tag="layer-1b-fine-detail",
+        field=theta_fine,
+        spacing=fine_sp,
+        mask_src=fine_mask,
+        mask_thr=0.5,
+        seed_pts=None,
+        stop_src=barrier_data,
+        stop_thr=0.94,
+        min_len=max(2.6, step_px * 0.9),
+        max_st=max(36, int(round(max_steps * 0.35))),
+        seed_ratio=0.82,
+        test_ratio=0.56,
+        max_turn=50.0,
+        turn_win=max(4.5, step_px * 1.3),
+        seed_off=202,
+        uses_darkness=True,
+    )
+    ribbons_1b: List[str] = []
+    geoms_1b: Optional[List[RibbonGeom]] = [] if geoms_by_layer is not None else None
+    for ln in fine_lines:
+        ribbons_1b.extend(
+            engraving_line_to_ribbons(
+                ln, dark_data, w, h, max(0.06, hl_cut * 0.92), 0.0, fine_sp * 0.68,
+                max(0.88, gamma), min_vis_w, sample_step, scale, simplify_tol, 0.0, geoms_1b
+            )
+        )
+    print(f"      layer-1b-fine-detail: {len(geoms_1b) if geoms_1b is not None else len(ribbons_1b)}")
+    if geoms_by_layer is not None and geoms_1b is not None:
+        geoms_by_layer.append(("layer-1b-fine-detail", geoms_1b))
+    layers_out.append(("layer-1b-fine-detail", ribbons_1b))
+
+    # 3) Mid-deep shadow cross-hatch with edge-stopping
+    theta_cross = (theta_macro + cross_rad).astype(np.float32)
+    cross_thr = max(0.46, min(0.72, hl_cut + 0.38))
+    cross_sp = step_px * 1.05
+    cross_lines = _get_or_trace_lines(
+        tag="layer-2-cross",
+        field=theta_cross,
+        spacing=cross_sp,
+        mask_src=dark_data,
+        mask_thr=max(0.35, cross_thr - 0.06),
+        seed_pts=None,
+        stop_src=barrier_data,
+        stop_thr=0.88,
+        min_len=max(min_length, step_px * 1.1),
+        max_st=max_steps,
+        seed_ratio=0.84,
+        test_ratio=0.58,
+        max_turn=45.0,
+        turn_win=max(5.5, step_px * 1.8),
+        seed_off=303,
+        uses_darkness=True,
+    )
+    ribbons_2: List[str] = []
+    geoms_2: Optional[List[RibbonGeom]] = [] if geoms_by_layer is not None else None
+    for ln in cross_lines:
+        ribbons_2.extend(
+            engraving_line_to_ribbons(
+                ln, dark_data, w, h, cross_thr, 0.0, max_w_base * 0.78,
+                max(0.95, gamma + 0.12), min_vis_w, sample_step, scale, simplify_tol, 0.0, geoms_2
+            )
+        )
+    print(f"      layer-2-cross: {len(geoms_2) if geoms_2 is not None else len(ribbons_2)}")
+    if geoms_by_layer is not None and geoms_2 is not None:
+        geoms_by_layer.append(("layer-2-cross", geoms_2))
+    layers_out.append(("layer-2-cross", ribbons_2))
+
+    # 4) Deep shadow core accent hatch
+    theta_deep = (theta_macro - cross_rad).astype(np.float32)
+    deep_thr = max(0.70, min(0.88, cross_thr + 0.24))
+    deep_sp = max(1.9, step_px * 0.90)
+    deep_lines = _get_or_trace_lines(
+        tag="layer-3-deep-cross",
+        field=theta_deep,
+        spacing=deep_sp,
+        mask_src=dark_data,
+        mask_thr=max(0.60, deep_thr - 0.05),
+        seed_pts=None,
+        stop_src=barrier_data,
+        stop_thr=0.94,
+        min_len=max(3.0, step_px * 0.9),
+        max_st=max(40, int(round(max_steps * 0.45))),
+        seed_ratio=0.84,
+        test_ratio=0.58,
+        max_turn=45.0,
+        turn_win=max(5.0, step_px * 1.5),
+        seed_off=404,
+        uses_darkness=True,
+    )
+    ribbons_3: List[str] = []
+    geoms_3: Optional[List[RibbonGeom]] = [] if geoms_by_layer is not None else None
+    for ln in deep_lines:
+        ribbons_3.extend(
+            engraving_line_to_ribbons(
+                ln, dark_data, w, h, deep_thr, 0.0, max_w_base * 0.68,
+                max(1.0, gamma + 0.18), min_vis_w, sample_step, scale, simplify_tol, 0.0, geoms_3
+            )
+        )
+    print(f"      layer-3-deep-cross: {len(geoms_3) if geoms_3 is not None else len(ribbons_3)}")
+    if geoms_by_layer is not None and geoms_3 is not None:
+        geoms_by_layer.append(("layer-3-deep-cross", geoms_3))
+    layers_out.append(("layer-3-deep-cross", ribbons_3))
+
+    # 5) Dedicated dark Hessian valley curves (wrinkles, lashes, dark hair strands, grass blades, fur)
+    val_thr = max(0.14, min(0.68, 0.30 * r_mult))
+    val_seeds = extract_ridge_seeds(val_str, threshold=val_thr, limit=14000)
+    val_sp = max(1.6, step_px * 0.72)
+    val_lines = _get_or_trace_lines(
+        tag="layer-4-valleys",
+        field=val_theta,
+        spacing=val_sp,
+        mask_src=val_data,
+        mask_thr=max(0.08, val_thr * 0.58),
+        seed_pts=val_seeds,
+        stop_src=None,
+        stop_thr=1.0,
+        min_len=max(4.5, step_px * 1.3),
+        max_st=max(60, int(round(max_steps * 0.65))),
+        seed_ratio=0.80,
+        test_ratio=0.52,
+        max_turn=38.0,
+        turn_win=max(4.5, step_px * 1.35),
+        seed_off=505,
+        uses_darkness=False,
+    )
+    ribbons_4: List[str] = []
+    geoms_4: Optional[List[RibbonGeom]] = [] if geoms_by_layer is not None else None
+    val_min_w = max(0.22, step_px * 0.08)
+    val_max_w = max(0.85, step_px * 0.42)
+    for ln in val_lines:
+        d_attr = _ridge_line_to_ribbon(
+            ln, val_data, w, h, val_min_w, val_max_w, sample_step, scale, simplify_tol, geoms_4
+        )
+        if d_attr:
+            ribbons_4.append(d_attr)
+    print(f"      layer-4-valleys: {len(geoms_4) if geoms_4 is not None else len(ribbons_4)}")
+    if geoms_by_layer is not None and geoms_4 is not None:
+        geoms_by_layer.append(("layer-4-valleys", geoms_4))
+    layers_out.append(("layer-4-valleys", ribbons_4))
+
+    # 6) Bright highlight hair/fur/grass strands drawn over dark shadows (mono mode only)
+    if include_light_ridges and geoms_by_layer is None:
+        rid_thr = max(0.18, min(0.72, 0.36 * r_mult))
+        rid_seeds = extract_ridge_seeds(
+            rid_str, threshold=rid_thr, limit=8000, mask_data=bg_dark_mask, mask_threshold=0.56
+        )
+        rid_sp = max(2.2, step_px * 0.95)
+        rid_lines = _get_or_trace_lines(
+            tag="layer-5-light-ridges",
+            field=rid_theta,
+            spacing=rid_sp,
+            mask_src=rid_data,
+            mask_thr=max(0.10, rid_thr * 0.52),
+            seed_pts=rid_seeds,
+            stop_src=None,
+            stop_thr=1.0,
+            min_len=max(5.5, step_px * 1.8),
+            max_st=max(60, int(round(max_steps * 0.55))),
+            seed_ratio=0.82,
+            test_ratio=0.55,
+            max_turn=38.0,
+            turn_win=max(4.5, step_px * 1.35),
+            seed_off=606,
+            uses_darkness=True,
+        )
+        ribbons_5: List[str] = []
+        r_min_w = max(0.24, step_px * 0.08)
+        r_max_w = max(0.75, step_px * 0.32)
+        for ln in rid_lines:
+            # Verify strand sits on a genuinely dark surround so it reads as bright hair/fur over shadow
+            mid_pt = ln[len(ln) // 2]
+            if sample_bilinear(bg_dark_mask, mid_pt[0], mid_pt[1]) < 0.54:
+                continue
+            d_attr = _ridge_line_to_ribbon(
+                ln, rid_data, w, h, r_min_w, r_max_w, sample_step, scale, simplify_tol, None
+            )
+            if d_attr:
+                ribbons_5.append(d_attr)
+        print(f"      layer-5-light-ridges: {len(ribbons_5)}")
+        layers_out.append(("layer-5-light-ridges", ribbons_5))
+
+    return layers_out
+
+
+# ---------------------------------------------------------------------------
 # Режим 4: Плоттерный (ETF + штрих-пунктирная модуляция + контуры)
 # ---------------------------------------------------------------------------
 
@@ -2841,6 +3396,7 @@ def write_ribbon_svg(
     fill_color: str,
     bg_color: str,
     transparent_bg: bool,
+    layer_colors: Optional[Dict[str, str]] = None,
 ) -> int:
     w_attr, h_attr, scale, h_view = _svg_header_dims(img_w, img_h, width_mm)
     w_view = img_w * scale
@@ -2873,7 +3429,10 @@ def write_ribbon_svg(
     for layer_id, paths in layers:
         if not paths:
             continue
-        out.append(f"    <g id={quoteattr(layer_id)}>")
+        if layer_colors and layer_id in layer_colors:
+            out.append(f"    <g id={quoteattr(layer_id)} fill={quoteattr(layer_colors[layer_id])}>")
+        else:
+            out.append(f"    <g id={quoteattr(layer_id)}>")
         for d_attr in paths:
             out.append(f'      <path d="{d_attr}"/>')
             total += 1
@@ -3386,13 +3945,13 @@ def main() -> None:
 
     min_dim = float(min(w, h))
     if args.depth_sigma is None:
-        args.depth_sigma = max(12.0, min_dim * 0.020)
+        args.depth_sigma = max(6.0, min_dim * 0.012) if args.style == "detailed" else max(12.0, min_dim * 0.020)
     if args.flow_sigma is None:
-        args.flow_sigma = max(14.0, min_dim * 0.022)
+        args.flow_sigma = max(6.0, min_dim * 0.014) if args.style == "detailed" else max(14.0, min_dim * 0.022)
     if args.max_steps is None:
         diag = math.hypot(w, h)
-        if args.style == "engraving":
-            est_step_size = max(0.75, min(2.4, step_px * 0.32))
+        if args.style in ("engraving", "detailed"):
+            est_step_size = max(0.75, min(2.4, step_px * 0.30))
             args.max_steps = max(260, int(math.ceil(0.85 * diag / est_step_size)))
         else:
             est_step_size = max(0.8, min(1.8, step_px * 0.25))
@@ -3607,6 +4166,72 @@ def main() -> None:
             )
         size_kb = os.path.getsize(output_path) / 1024.0
         print(t(f"Done: {total} strokes, {size_kb:.1f} KB.", f"Готово: {total} штрихов, {size_kb:.1f} КБ."))
+        _print_cache_summary()
+        return
+
+    if args.style == "detailed":
+        print(t("[2/4] Computing multi-scale flow, barrier & Hessian ridges...", "[2/4] Расчёт многомасштабного поля, барьеров и хребтов Гессиана..."))
+        if args.save_maps:
+            save_debug_maps(output_path, depth, darkness)
+
+        print(t("[3/4] Tracing adaptive etching & ridge/valley curves...", "[3/4] Построение адаптивной штриховки и отдельных кривых по хребтам..."))
+        geoms_det: Optional[List[Tuple[str, List[RibbonGeom]]]] = [] if use_color else None
+        layers_det = build_detailed_ribbons(
+            lum=lum,
+            depth=depth,
+            darkness=darkness,
+            step_px=step_px,
+            depth_sigma=args.depth_sigma,
+            flow_sigma=args.flow_sigma,
+            cross_angle_deg=args.cross_angle,
+            highlight_cut=args.detail_highlight_cut,
+            ridge_strength_mult=args.detail_ridge_strength,
+            include_light_ridges=(not args.no_light_ridges and not args.transparent_bg),
+            max_w_ratio=args.max_width_ratio,
+            gamma=args.gamma,
+            min_length=args.min_length,
+            max_steps=args.max_steps,
+            simplify_tol=args.simplify_tol,
+            scale=scale,
+            geoms_by_layer=geoms_det,
+            cache=cache,
+            depth_sig=depth_sig,
+            darkness_sig=darkness_sig,
+            seed_val=args.seed,
+        )
+        print(t(f"[4/4] Saving SVG to '{output_path}'...", f"[4/4] Сохранение SVG в '{output_path}'..."))
+        if use_color and rgb_arr is not None and geoms_det is not None:
+            color_layers = colorize_ribbons_to_layers(
+                geoms_det,
+                rgb_arr,
+                palette,
+                args.color_mode,
+                step_px,
+                split_delta,
+                args.marker_width_mult,
+                scale,
+                args.simplify_tol,
+                args.seed,
+            )
+            if not args.no_color_ink:
+                ink_accents = _get_ink_accents()
+            total = write_color_ribbon_svg(
+                output_path, color_layers, w, h, args.width_mm, brush_opacity, args.bg_color, args.transparent_bg, ink_accents, ink_w_px
+            )
+        else:
+            total = write_ribbon_svg(
+                output_path,
+                layers_det,
+                w,
+                h,
+                args.width_mm,
+                args.stroke_color,
+                args.bg_color,
+                args.transparent_bg,
+                layer_colors={"layer-5-light-ridges": args.bg_color},
+            )
+        size_kb = os.path.getsize(output_path) / 1024.0
+        print(t(f"Done: {total} ribbons, {size_kb:.1f} KB.", f"Готово: {total} лент, {size_kb:.1f} КБ."))
         _print_cache_summary()
         return
 

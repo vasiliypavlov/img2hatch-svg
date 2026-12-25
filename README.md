@@ -182,6 +182,48 @@ python hatch_svg.py docs/image1.png output/14_color_marker_plotter.svg --style p
 
 <p align="center"> <img src="./output/14_color_marker_plotter.svg" alt="output/14_color_marker_plotter.svg" width="480"> </p>
 
+### 14. Color marker — plotter strokes (18 colors)
+
+Цветной стиль для перьевого плоттера в режиме маркера (`--color-mode marker`, палитра `18` цветов) с шагом `5.0`.
+
+**Команда CLI:**
+
+```bash
+python hatch_svg.py docs/image1.png output/14_color_marker_plotter.svg --style plotter --step 5.0 --color-mode marker --palette-size 18
+```
+
+<p align="center"> <img src="./output/14_color_marker_plotter.svg" alt="output/14_color_marker_plotter.svg" width="480"> </p>
+
+### 15. Процедурный режим --style detailed.
+
+* Чистые светлые участки: яркие участки ниже порога --detail-highlight-cut (по умолчанию 0.16) остаются чистой бумагой без фоновой штриховки.
+* Адаптивный шаг и стоп-границы: гладкие формы штрихуются более редкими длинными дугами (layer-1-form), зоны с высокой детализацией получают отдельный плотный проход (layer-1b-fine-detail), перекрёстные тени ложатся в полутенях и глубоких тенях (layer-2-cross, layer-3-deep-cross), а линии останавливаются на сильных границах.
+* Отдельные кривые по хребтам и бороздам (Hessian): поверх штриховки строятся самостоятельные сужающиеся дуги для морщин, ресниц, прядей, травинок и шерсти (layer-4-valleys), а в монохроме — также светлые пряди поверх тёмных теней (layer-5-light-ridges, отключается через --no-light-ridges). Чувствительность регулируется параметром --detail-ridge-strength.
+
+**Команда CLI:**
+
+```bash
+python hatch_svg.py docs/image1.png output/15_detailed_auto.svg  --style detailed --step auto
+```
+
+<p align="center"> <img src="./output/15_detailed_auto.svg" alt="output/15_detailed_auto.svg" width="480"> </p>
+
+**Команда CLI:**
+
+```bash
+python hatch_svg.py docs/image1.png output/16_detailed_crisp.svg --style detailed --step 2.8 --detail-highlight-cut 0.22 --detail-ridge-strength 0.85
+```
+
+<p align="center"> <img src="./output/16_detailed_crisp.svg" alt="output/16_detailed_crisp.svg" width="480"> </p>
+
+**Команда CLI:**
+
+```bash
+python hatch_svg.py docs/image1.png docs/17_detailed_color_pencil.svg --style detailed --step 3.0 --color-mode pencil --palette-size 24
+```
+
+<p align="center"> <img src="./output/17_detailed_color_pencil.svg" alt="output/17_detailed_color_pencil.svg" width="480"> </p>
+
 ## Лицензия
 
 Проект распространяется под лицензией [GNU General Public License v3+](https://www.google.com/search?q=LICENSE).

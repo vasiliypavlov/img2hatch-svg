@@ -38,64 +38,76 @@ echo Test image   : "%INPUT_IMG%"
 echo Output folder: "%OUT_DIR%"
 echo.
 
-echo [1/14] contour - auto step ^(populates cache + saves debug maps^)
+echo [1/17] contour - auto step ^(populates cache + saves debug maps^)
 "%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\01_contour_auto.svg" --style contour --step auto --save-maps
 if errorlevel 1 goto :fail
 
-echo [2/14] contour - dense step 5, stronger depth relief
+echo [2/17] contour - dense step 5, stronger depth relief
 "%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\02_contour_dense.svg" --style contour --step 5 --depth-weight 0.72
 if errorlevel 1 goto :fail
 
-echo [3/14] spiral - auto step
+echo [3/17] spiral - auto step
 "%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\03_spiral_auto.svg" --style spiral --step auto
 if errorlevel 1 goto :fail
 
-echo [4/14] spiral - dramatic depth warp
+echo [4/17] spiral - dramatic depth warp
 "%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\04_spiral_warp.svg" --style spiral --step 6 --depth-warp 3.5 --gamma 1.15
 if errorlevel 1 goto :fail
 
-echo [5/14] engraving - auto step ^(continuous lines, double crosshatch^)
+echo [5/17] engraving - auto step ^(continuous lines, double crosshatch^)
 "%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\05_engraving_auto.svg" --style engraving --step auto
 if errorlevel 1 goto :fail
 
-echo [6/14] engraving - fine hairline skin + classic 50 deg angle
+echo [6/17] engraving - fine hairline skin + classic 50 deg angle
 "%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\06_engraving_classic.svg" --style engraving --step 2.2 --cross-angle 50 --hairline-ratio 0.05
 if errorlevel 1 goto :fail
 
-echo [7/14] engraving - dense triple hatch
+echo [7/17] engraving - dense triple hatch
 "%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\07_engraving_triple.svg" --style engraving --step 2.8 --cross-angle 44 --triple-hatch
 if errorlevel 1 goto :fail
 
-echo [8/14] engraving - optional sharp-bend breaks ^(--break-angle 45^)
+echo [8/17] engraving - optional sharp-bend breaks ^(--break-angle 45^)
 "%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\08_engraving_break45.svg" --style engraving --step 2.4 --break-angle 45
 if errorlevel 1 goto :fail
 
-echo [9/14] plotter - auto step ^(ETF dashes + major contours^)
+echo [9/17] plotter - auto step ^(ETF dashes + major contours^)
 "%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\09_plotter_auto.svg" --style plotter --step auto
 if errorlevel 1 goto :fail
 
-echo [10/14] plotter - dense fine pen
+echo [10/17] plotter - dense fine pen
 "%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\10_plotter_dense.svg" --style plotter --step 4.5 --pen-width 1.0 --dash-cycle 1.8
 if errorlevel 1 goto :fail
 
-echo [11/14] plotter - A4 print scale ^(mm^)
+echo [11/17] plotter - A4 print scale ^(mm^)
 "%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\11_plotter_a4_mm.svg" --style plotter --step 5.5 --width-mm 210 --pen-width-mm 0.25
 if errorlevel 1 goto :fail
 
-echo [12/14] color pencil - engraving crosshatch ^(24 colors^)
+echo [12/17] color pencil - engraving crosshatch ^(24 colors^)
 "%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\12_color_pencil_engraving.svg" --style engraving --step 2.8 --color-mode pencil --palette-size 24
 if errorlevel 1 goto :fail
 
-echo [13/14] color marker - contour ribbons ^(18 colors^)
+echo [13/17] color marker - contour ribbons ^(18 colors^)
 "%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\13_color_marker_contour.svg" --style contour --step 5.5 --color-mode marker --palette-size 18
 if errorlevel 1 goto :fail
 
-echo [14/14] color marker - plotter strokes ^(18 colors^)
+echo [14/17] color marker - plotter strokes ^(18 colors^)
 "%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\14_color_marker_plotter.svg" --style plotter --step 5.0 --color-mode marker --palette-size 18
 if errorlevel 1 goto :fail
 
+echo [15/17] detailed - auto step ^(clean highlights + Hessian ridges + edge-stop^)
+"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\15_detailed_auto.svg" --style detailed --step auto
+if errorlevel 1 goto :fail
+
+echo [16/17] detailed - crisp editorial ink ^(stronger white paper + fine ridges^)
+"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\16_detailed_crisp.svg" --style detailed --step 2.8 --detail-highlight-cut 0.22 --detail-ridge-strength 0.85
+if errorlevel 1 goto :fail
+
+echo [17/17] detailed - color pencil ^(24 colors^)
+"%PY%" "%SCRIPT_DIR%hatch_svg.py" "%INPUT_IMG%" "%OUT_DIR%\17_detailed_color_pencil.svg" --style detailed --step 3.0 --color-mode pencil --palette-size 24
+if errorlevel 1 goto :fail
+
 echo.
-echo [DONE] All 14 SVG presets saved to: "%OUT_DIR%"
+echo [DONE] All 17 SVG presets saved to: "%OUT_DIR%"
 pause
 exit /b 0
 

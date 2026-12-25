@@ -2,32 +2,29 @@
 
 Инструмент командной строки на Python для конвертации растровых изображений в векторную графику SVG с перекрёстной штриховкой (*crosshatch*).
 
-Скрипт пакетного запуска [run_presets.bat](https://www.google.com/search?q=run_presets.bat) автоматически берёт первое найденное изображение (`.jpg`, `.jpeg`, `.png` или `.webp`) из папки `docs/`, выполняет 10 пресетов генерации с помощью `hatch_svg.py` и сохраняет результаты в папку [output/](https://www.google.com/search?q=output%2F). На первом шаге (`--save-maps`) создаются карта глубины `output/01_contour_auto_depth.png` и карта тона `output/01_contour_auto_tone.png`; карта глубины затем переиспользуется остальными пресетами через флаг `--depth-map`.
+Скрипт пакетного запуска [run_presets.bat](https://www.google.com/search?q=run_presets.bat) автоматически берёт первое найденное изображение (`.jpg`, `.jpeg`, `.png` или `.webp`) из папки `docs/`, выполняет 14 пресетов генерации с помощью `hatch_svg.py` и сохраняет результаты в папку [output/](https://www.google.com/search?q=output%2F). На первом шаге (`--save-maps`) заполняется кэш и сохраняются отладочные карты глубины `output/01_contour_auto_depth.png` и тона `output/01_contour_auto_tone.png`.
 
 ## Результаты генерации
 
 ### 1. Contour — auto step
 
-Автоматический шаг штриховки с сохранением переиспользуемых карт глубины и тона (`--save-maps`).
+Автоматический шаг штриховки с заполнением кэша и сохранением отладочных карт (`--save-maps`).
 
 **Команда CLI:**
 
 ```bash
-python hatch_svg.py <input_image> output/01_contour_auto.svg --style contour --step auto --save-maps
+python hatch_svg.py docs/image1.png output/01_contour_auto.svg --style contour --step auto --save-maps
 ```
-<p align="center">
-  <img src="./docs/image1.png" alt="docs/image1.png" width="480">
-</p>
 
-<p align="center">
-  <img src="./output/01_contour_auto.svg" alt="output/01_contour_auto.svg" width="480">
-</p>
+<p align="center"> <img src="./docs/image1.png" alt="docs/image1.png" width="480"> </p>
+
+<p align="center"> <img src="./output/01_contour_auto.svg" alt="output/01_contour_auto.svg" width="480"> </p>
 
 **Сохранённые карты (`--save-maps`):**
 
 | Карта глубины (`output/01_contour_auto_depth.png`) | Карта тона (`output/01_contour_auto_tone.png`) |
 | --- | --- |
-| ![](./output/01_contour_auto_depth.png) | ![](./output/01_contour_auto_tone.png) |
+|  |  |
 
 ### 2. Contour — dense step 5, stronger depth relief
 
@@ -36,14 +33,10 @@ python hatch_svg.py <input_image> output/01_contour_auto.svg --style contour --s
 **Команда CLI:**
 
 ```bash
-python hatch_svg.py <input_image> output/02_contour_dense.svg --style contour --step 5 --depth-weight 0.72 --depth-map output/01_contour_auto_depth.png
+python hatch_svg.py docs/image1.png output/02_contour_dense.svg --style contour --step 5 --depth-weight 0.72
 ```
 
-<p align="center">
-
-  <img src="./output/02_contour_dense.svg" alt="output/02_contour_dense.svg" width="480">
-
-</p>
+<p align="center"> <img src="./output/02_contour_dense.svg" alt="output/02_contour_dense.svg" width="480"> </p>
 
 ### 3. Spiral — auto step
 
@@ -52,14 +45,10 @@ python hatch_svg.py <input_image> output/02_contour_dense.svg --style contour --
 **Команда CLI:**
 
 ```bash
-python hatch_svg.py <input_image> output/03_spiral_auto.svg --style spiral --step auto --depth-map output/01_contour_auto_depth.png
+python hatch_svg.py docs/image1.png output/03_spiral_auto.svg --style spiral --step auto
 ```
 
-<p align="center">
-
-  <img src="./output/03_spiral_auto.svg" alt="output/03_spiral_auto.svg" width="480">
-
-</p>
+<p align="center"> <img src="./output/03_spiral_auto.svg" alt="output/03_spiral_auto.svg" width="480"> </p>
 
 ### 4. Spiral — dramatic depth warp
 
@@ -68,30 +57,22 @@ python hatch_svg.py <input_image> output/03_spiral_auto.svg --style spiral --ste
 **Команда CLI:**
 
 ```bash
-python hatch_svg.py <input_image> output/04_spiral_warp.svg --style spiral --step 6 --depth-warp 3.5 --gamma 1.15 --depth-map output/01_contour_auto_depth.png
+python hatch_svg.py docs/image1.png output/04_spiral_warp.svg --style spiral --step 6 --depth-warp 3.5 --gamma 1.15
 ```
 
-<p align="center">
-
-  <img src="./output/04_spiral_warp.svg" alt="output/04_spiral_warp.svg" width="480">
-
-</p>
+<p align="center"> <img src="./output/04_spiral_warp.svg" alt="output/04_spiral_warp.svg" width="480"> </p>
 
 ### 5. Engraving — auto step
 
-Гравюрная штриховка с мягкими светами и двойной перекрёстной штриховкой при автоматическом шаге.
+Гравюрная штриховка: непрерывные линии и двойная перекрёстная штриховка при автоматическом шаге.
 
 **Команда CLI:**
 
 ```bash
-python hatch_svg.py <input_image> output/05_engraving_auto.svg --style engraving --step auto --depth-map output/01_contour_auto_depth.png
+python hatch_svg.py docs/image1.png output/05_engraving_auto.svg --style engraving --step auto
 ```
 
-<p align="center">
-
-  <img src="./output/05_engraving_auto.svg" alt="output/05_engraving_auto.svg" width="480">
-
-</p>
+<p align="center"> <img src="./output/05_engraving_auto.svg" alt="output/05_engraving_auto.svg" width="480"> </p>
 
 ### 6. Engraving — fine hairline skin + classic 50 deg angle
 
@@ -100,14 +81,10 @@ python hatch_svg.py <input_image> output/05_engraving_auto.svg --style engraving
 **Команда CLI:**
 
 ```bash
-python hatch_svg.py <input_image> output/06_engraving_classic.svg --style engraving --step 2.2 --cross-angle 50 --hairline-ratio 0.05 --depth-map output/01_contour_auto_depth.png
+python hatch_svg.py docs/image1.png output/06_engraving_classic.svg --style engraving --step 2.2 --cross-angle 50 --hairline-ratio 0.05
 ```
 
-<p align="center">
-
-  <img src="./output/06_engraving_classic.svg" alt="output/06_engraving_classic.svg" width="480">
-
-</p>
+<p align="center"> <img src="./output/06_engraving_classic.svg" alt="output/06_engraving_classic.svg" width="480"> </p>
 
 ### 7. Engraving — dense triple hatch
 
@@ -116,63 +93,116 @@ python hatch_svg.py <input_image> output/06_engraving_classic.svg --style engrav
 **Команда CLI:**
 
 ```bash
-python hatch_svg.py <input_image> output/07_engraving_triple.svg --style engraving --step 2.8 --cross-angle 44 --triple-hatch --depth-map output/01_contour_auto_depth.png
+python hatch_svg.py docs/image1.png output/07_engraving_triple.svg --style engraving --step 2.8 --cross-angle 44 --triple-hatch
 ```
 
-<p align="center">
+<p align="center"> <img src="./output/07_engraving_triple.svg" alt="output/07_engraving_triple.svg" width="480"> </p>
 
-  <img src="./output/07_engraving_triple.svg" alt="output/07_engraving_triple.svg" width="480">
+### 8. Engraving — optional sharp-bend breaks
 
-</p>
-
-### 8. Plotter — auto step
-
-Стиль для перьевого плоттера: штрихи по полю направлений (ETF) и сплошные контуры с автоматическим шагом.
+Гравюрная штриховка с разрывами линий на резких изгибах (`--break-angle 45`) и шагом `2.4`.
 
 **Команда CLI:**
 
 ```bash
-python hatch_svg.py <input_image> output/08_plotter_auto.svg --style plotter --step auto --depth-map output/01_contour_auto_depth.png
+python hatch_svg.py docs/image1.png output/08_engraving_break45.svg --style engraving --step 2.4 --break-angle 45
 ```
 
-<p align="center">
+<p align="center"> <img src="./output/08_engraving_break45.svg" alt="output/08_engraving_break45.svg" width="480"> </p>
 
-  <img src="./output/08_plotter_auto.svg" alt="output/08_plotter_auto.svg" width="480">
+### 9. Plotter — auto step
 
-</p>
+Стиль для перьевого плоттера: штрихи по полю направлений (ETF) и основные контуры с автоматическим шагом.
 
-### 9. Plotter — dense fine pen
+**Команда CLI:**
+
+```bash
+python hatch_svg.py docs/image1.png output/09_plotter_auto.svg --style plotter --step auto
+```
+
+<p align="center"> <img src="./output/09_plotter_auto.svg" alt="output/09_plotter_auto.svg" width="480"> </p>
+
+### 10. Plotter — dense fine pen
 
 Плотный вариант для тонкого пера с шагом `4.5`, толщиной `1.0` и циклом штриха `1.8`.
 
 **Команда CLI:**
 
 ```bash
-python hatch_svg.py <input_image> output/09_plotter_dense.svg --style plotter --step 4.5 --pen-width 1.0 --dash-cycle 1.8 --depth-map output/01_contour_auto_depth.png
+python hatch_svg.py docs/image1.png output/10_plotter_dense.svg --style plotter --step 4.5 --pen-width 1.0 --dash-cycle 1.8
 ```
 
-<p align="center">
+<p align="center"> <img src="./output/10_plotter_dense.svg" alt="output/10_plotter_dense.svg" width="480"> </p>
 
-  <img src="./output/09_plotter_dense.svg" alt="output/09_plotter_dense.svg" width="480">
-
-</p>
-
-### 10. Plotter — A4 print scale (mm)
+### 11. Plotter — A4 print scale (mm)
 
 Масштаб для печати на листе A4 с указанием размеров в миллиметрах: ширина `210` мм и толщина пера `0.25` мм.
 
 **Команда CLI:**
 
 ```bash
-python hatch_svg.py <input_image> output/10_plotter_a4_mm.svg --style plotter --step 5.5 --width-mm 210 --pen-width-mm 0.25 --depth-map output/01_contour_auto_depth.png
+python hatch_svg.py docs/image1.png output/11_plotter_a4_mm.svg --style plotter --step 5.5 --width-mm 210 --pen-width-mm 0.25
 ```
 
-<p align="center">
+<p align="center"> <img src="./output/11_plotter_a4_mm.svg" alt="output/11_plotter_a4_mm.svg" width="480"> </p>
 
-  <img src="./output/10_plotter_a4_mm.svg" alt="output/10_plotter_a4_mm.svg" width="480">
+### 12. Color pencil — engraving crosshatch (24 colors)
 
-</p>
+Цветная гравюрная перекрёстная штриховка в режиме карандаша (`--color-mode pencil`, палитра `24` цвета) с шагом `2.8`.
+
+**Команда CLI:**
+
+```bash
+python hatch_svg.py docs/image1.png output/12_color_pencil_engraving.svg --style engraving --step 2.8 --color-mode pencil --palette-size 24
+```
+
+<p align="center"> <img src="./output/12_color_pencil_engraving.svg" alt="output/12_color_pencil_engraving.svg" width="480"> </p>
+
+### 13. Color marker — contour ribbons (18 colors)
+
+Цветная контурная штриховка лентами в режиме маркера (`--color-mode marker`, палитра `18` цветов) с шагом `5.5`.
+
+**Команда CLI:**
+
+```bash
+python hatch_svg.py docs/image1.png output/13_color_marker_contour.svg --style contour --step 5.5 --color-mode marker --palette-size 18
+```
+
+<p align="center"> <img src="./output/13_color_marker_contour.svg" alt="output/13_color_marker_contour.svg" width="480"> </p>
+
+### 14. Color marker — plotter strokes (18 colors)
+
+Цветной стиль для перьевого плоттера в режиме маркера (`--color-mode marker`, палитра `18` цветов) с шагом `5.0`.
+
+**Команда CLI:**
+
+```bash
+python hatch_svg.py docs/image1.png output/14_color_marker_plotter.svg --style plotter --step 5.0 --color-mode marker --palette-size 18
+```
+
+<p align="center"> <img src="./output/14_color_marker_plotter.svg" alt="output/14_color_marker_plotter.svg" width="480"> </p>
 
 ## Лицензия
 
-Проект распространяется под лицензией [GNU General Public License v3+](LICENSE).
+Проект распространяется под лицензией [GNU General Public License v3+](https://www.google.com/search?q=LICENSE).
+
+---
+
+## Support / Поддержать проект
+
+**USDT (TRC-20):**
+
+```text
+TG7fET9fATyShXwY9So7EBYbzN7htwf5nz
+```
+
+**TON / USDT (TON):**
+
+```text
+UQB550MBpr2IXxBz9seAm7N9kLqOiFGOJWIx4AqB7C3p-MkE
+```
+
+**Bitcoin (BTC):**
+
+```text
+bc1pqr3ds2yrt2z7z94q5js3sat6q5cf3uzlelsz2fkkqyuhlxr7us0smvf0ch

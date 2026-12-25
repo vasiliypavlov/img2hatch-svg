@@ -182,18 +182,6 @@ python hatch_svg.py docs/image1.png output/14_color_marker_plotter.svg --style p
 
 <p align="center"> <img src="./output/14_color_marker_plotter.svg" alt="output/14_color_marker_plotter.svg" width="480"> </p>
 
-### 14. Color marker — plotter strokes (18 colors)
-
-Цветной стиль для перьевого плоттера в режиме маркера (`--color-mode marker`, палитра `18` цветов) с шагом `5.0`.
-
-**Команда CLI:**
-
-```bash
-python hatch_svg.py docs/image1.png output/14_color_marker_plotter.svg --style plotter --step 5.0 --color-mode marker --palette-size 18
-```
-
-<p align="center"> <img src="./output/14_color_marker_plotter.svg" alt="output/14_color_marker_plotter.svg" width="480"> </p>
-
 ### 15. Процедурный режим --style detailed.
 
 * Чистые светлые участки: яркие участки ниже порога --detail-highlight-cut (по умолчанию 0.16) остаются чистой бумагой без фоновой штриховки.
